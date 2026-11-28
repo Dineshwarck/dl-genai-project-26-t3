@@ -3,10 +3,12 @@ import sys
 import time
 import gc
 import ctypes
+import argparse
 import numpy as np
 import pandas as pd
 import cv2
 import albumentations as A
+from sklearn.model_selection import StratifiedKFold
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -42,7 +44,8 @@ class CFG:
     IN_CHANNELS = 3
     NUM_CLASSES = 4
     BATCH_SIZE = 16  # Per GPU batch size
-    EPOCHS = 40
+    EPOCHS = 30
+    NUM_FOLDS = 5
     LR = 3e-4
     WEIGHT_DECAY = 1e-4
     VAL_SIZE = 0.20
@@ -162,6 +165,28 @@ def get_stratified_split(df, val_size=0.20, random_state=42):
     train_df = pivoted.iloc[train_idx].drop(columns=['signature']).reset_index(drop=True)
     val_df = pivoted.iloc[val_idx].drop(columns=['signature']).reset_index(drop=True)
     return train_df, val_df
+
+
+def get_stratified_folds(df, n_splits=5, random_state=42):
+    if 'defect_type' in df.columns:
+        pivoted = df.pivot(index='image_id', columns='defect_type', values='mask_rle').reset_index()
+    else:
+        pivoted = df.copy()
+
+    def get_signature(row):
+        return tuple(int(pd.notna(row[c]) and str(row[c]).strip() != '') for c in CFG.DEFECT_CLASSES)
+
+    pivoted['signature'] = pivoted.apply(get_signature, axis=1)
+    strat_key = pivoted['signature'].apply(lambda sig: 'empty' if sum(sig) == 0 else f"comb_{''.join(map(str, sig))}")
+    counts = strat_key.value_counts()
+    rare_classes = counts[counts < n_splits].index
+    strat_key_binned = strat_key.apply(lambda k: 'rare_defect' if k in rare_classes else k)
+
+    pivoted['fold'] = -1
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    for f_idx, (_, val_idx) in enumerate(skf.split(pivoted, strat_key_binned)):
+        pivoted.loc[val_idx, 'fold'] = f_idx
+    return pivoted.drop(columns=['signature']).reset_index(drop=True)
 
 
 def get_defect_aware_weights(df, clean_weight=0.2, a_weight=4.0, b_weight=12.0, c_weight=1.2, d_weight=1.5):
@@ -385,6 +410,14 @@ class ComboLoss(nn.Module):
 
 
 def train_ddp():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--fold', type=int, default=0)
+    parser.add_argument('--n_folds', type=int, default=CFG.NUM_FOLDS)
+    parser.add_argument('--epochs', type=int, default=CFG.EPOCHS)
+    args, _ = parser.parse_known_args()
+    CFG.EPOCHS = args.epochs
+    CFG.NUM_FOLDS = args.n_folds
+
     # 1. Distributed Setup
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
         rank = int(os.environ["RANK"])
@@ -419,7 +452,7 @@ def train_ddp():
 
     if rank == 0:
         print("=" * 70)
-        print(f"  STARTING 2-GPU DISTRIBUTEDDATAPARALLEL (DDP) TRAINING (40 EPOCHS)")
+        print(f"  STARTING 2-GPU DDP TRAINING — FOLD {args.fold + 1}/{args.n_folds} ({CFG.EPOCHS} EPOCHS)")
         print(f"  World Size: {world_size} GPUs | Master Rank: {rank} | Per-GPU Batch: {CFG.BATCH_SIZE}")
         print(f"  Effective Global Batch Size: {CFG.BATCH_SIZE * world_size}")
         print("=" * 70)
@@ -434,7 +467,9 @@ def train_ddp():
     val_tf = A.Compose([A.Resize(height=CFG.IMG_HEIGHT, width=CFG.IMG_WIDTH)])
 
     df = pd.read_csv(CFG.DATA_CSV)
-    train_df, val_df = get_stratified_split(df, val_size=CFG.VAL_SIZE, random_state=CFG.SEED)
+    folds_df = get_stratified_folds(df, n_splits=args.n_folds, random_state=CFG.SEED)
+    train_df = folds_df[folds_df['fold'] != args.fold].drop(columns=['fold']).reset_index(drop=True)
+    val_df = folds_df[folds_df['fold'] == args.fold].drop(columns=['fold']).reset_index(drop=True)
 
     train_dataset = SurfaceDefectDataset(train_df, image_dir=CFG.IMAGE_DIR, transforms=train_tf)
     val_dataset = SurfaceDefectDataset(val_df, image_dir=CFG.IMAGE_DIR, transforms=val_tf)
@@ -470,7 +505,7 @@ def train_ddp():
     start_epoch = 1
 
     # Resume support
-    ckpt_path = 'models/best_resattunet.pth'
+    ckpt_path = f'models/best_resattunet_fold{args.fold}.pth'
     if getattr(CFG, 'FORCE_RETRAIN', False):
         start_epoch = 1
         best_score = -1.0
@@ -503,8 +538,10 @@ def train_ddp():
             run = wandb.init(
                 project=CFG.WANDB_PROJECT,
                 entity=CFG.WANDB_ENTITY,
-                name=f"surfaceguard-resattunet-ddp-{int(time.time())}",
+                name=f"surfaceguard-resattunet-fold{args.fold}-{int(time.time())}",
                 config={
+                    'fold': args.fold,
+                    'n_folds': args.n_folds,
                     'epochs': CFG.EPOCHS,
                     'batch_size_per_gpu': CFG.BATCH_SIZE,
                     'world_size': world_size,
@@ -682,22 +719,22 @@ def train_ddp():
                         'official_score': official,
                     }
                 }
-                torch.save(save_payload, 'models/best_resattunet.pth')
+                torch.save(save_payload, ckpt_path)
                 del raw_dict, save_payload
-                print(f"  >> [Rank 0] Saved new best model! Score: {best_score:.4f}")
+                print(f"  >> [Rank 0] Saved new best Fold {args.fold} model! Score: {best_score:.4f}")
 
                 # Immediate in-loop W&B artifact upload
                 if run is not None:
                     try:
                         artifact = wandb.Artifact(
-                            name='resattunet-best',
+                            name=f'resattunet-fold{args.fold}-best',
                             type='model',
-                            description=f'Best ResAttentionUNet checkpoint at Epoch {epoch:02d} (Score: {best_score:.4f})',
-                            metadata={'official_score': float(best_score), 'epoch': epoch, 'epochs': CFG.EPOCHS}
+                            description=f'Best ResAttentionUNet Fold {args.fold} checkpoint at Epoch {epoch:02d} (Score: {best_score:.4f})',
+                            metadata={'fold': args.fold, 'n_folds': args.n_folds, 'official_score': float(best_score), 'epoch': epoch, 'epochs': CFG.EPOCHS}
                         )
-                        artifact.add_file('models/best_resattunet.pth')
+                        artifact.add_file(ckpt_path)
                         run.log_artifact(artifact)
-                        print(f"  >> [Rank 0 Artifact] Uploaded 'resattunet-best' to W&B (Epoch {epoch:02d}, Score: {best_score:.4f})")
+                        print(f"  >> [Rank 0 Artifact] Uploaded 'resattunet-fold{args.fold}-best' to W&B (Epoch {epoch:02d}, Score: {best_score:.4f})")
                     except Exception as e:
                         print(f"  >> [Rank 0 Artifact] Upload notice: {e}")
 
