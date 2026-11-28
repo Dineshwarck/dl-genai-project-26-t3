@@ -793,6 +793,9 @@ def train_ddp():
         if is_distributed:
             dist.barrier()
 
+        if is_distributed:
+            dist.barrier()
+
         del train_pbar, train_loader, train_sampler
         gc.collect()
         if device.type == 'cuda':
