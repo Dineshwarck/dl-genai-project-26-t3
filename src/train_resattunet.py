@@ -1,6 +1,8 @@
 import os
 import sys
+import shutil
 import time
+import datetime
 import gc
 import ctypes
 import argparse
@@ -28,6 +30,11 @@ try:
     ctypes.CDLL('libc.so.6').mallopt(ctypes.c_int(-101), ctypes.c_int(1))
 except Exception:
     pass
+
+# Prevent NCCL P2P deadlocks on Kaggle/cloud PCIe multi-GPU setups (virtualized KVM/GCP)
+os.environ["NCCL_P2P_DISABLE"] = "1"
+os.environ["NCCL_IB_DISABLE"] = "1"
+os.environ["NCCL_DEBUG"] = "WARN"
 
 cv2.setNumThreads(0)
 cv2.ocl.setUseOpenCL(False)
@@ -58,7 +65,7 @@ class CFG:
     WANDB_PROJECT = '24F2004781-t32026'
     WANDB_ENTITY = 'dineshwar-developer-indian-institute-of-technology'
     RESUME_IF_CHECKPOINT_EXISTS = True
-    FORCE_RETRAIN = True
+    FORCE_RETRAIN = False
 
 
 def resolve_paths():
@@ -439,6 +446,7 @@ def train_ddp():
             "init_method": "env://",
             "rank": rank,
             "world_size": world_size,
+            "timeout": datetime.timedelta(minutes=30),
         }
         try:
             if backend == "nccl" and torch.cuda.is_available():
@@ -447,6 +455,11 @@ def train_ddp():
         except TypeError:
             init_kwargs.pop("device_id", None)
             dist.init_process_group(**init_kwargs)
+
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        local_rank = int(os.environ.get("LOCAL_RANK", rank))
+        device = torch.device(f"cuda:{local_rank}")
 
     resolve_paths()
 
@@ -506,16 +519,31 @@ def train_ddp():
 
     # Resume support
     ckpt_path = f'models/best_resattunet_fold{args.fold}.pth'
+    if rank == 0 and not (os.path.exists(ckpt_path) and os.path.getsize(ckpt_path) > 1000) and wandb is not None:
+        try:
+            api = wandb.Api()
+            art = api.artifact(f"{CFG.WANDB_ENTITY}/{CFG.WANDB_PROJECT}/resattunet-fold{args.fold}-best:latest", type='model')
+            dl_dir = art.download(root='models')
+            dl_file = os.path.join(dl_dir, f'best_resattunet_fold{args.fold}.pth')
+            if os.path.exists(dl_file) and dl_file != ckpt_path:
+                shutil.copyfile(dl_file, ckpt_path)
+            print(f"  >> [W&B] Downloaded existing Fold {args.fold} checkpoint from W&B artifact.")
+        except Exception:
+            pass
+
+    if is_distributed:
+        dist.barrier()
+
     if getattr(CFG, 'FORCE_RETRAIN', False):
         start_epoch = 1
         best_score = -1.0
         if rank == 0:
             print(f"  >> [Rank 0] CFG.FORCE_RETRAIN is True: Training fresh ResAttentionUNet for all {CFG.EPOCHS} epochs from scratch.")
-    elif CFG.RESUME_IF_CHECKPOINT_EXISTS and os.path.exists(ckpt_path):
+    elif CFG.RESUME_IF_CHECKPOINT_EXISTS and os.path.exists(ckpt_path) and os.path.getsize(ckpt_path) > 1000:
         if rank == 0:
             print(f"  >> [Rank 0] Resuming weights from existing checkpoint: {ckpt_path}")
         try:
-            ckpt = torch.load(ckpt_path, map_location=device)
+            ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
             state_dict = ckpt['state_dict'] if (isinstance(ckpt, dict) and 'state_dict' in ckpt) else ckpt
             state_dict = {k.replace('module.', ''): v for k, v in state_dict.items()}
             target_model = model.module if hasattr(model, 'module') else model
@@ -525,11 +553,34 @@ def train_ddp():
                     start_epoch = int(ckpt['epoch']) + 1
                 if 'official_score' in ckpt:
                     best_score = float(ckpt['official_score'])
+                if 'history' in ckpt and isinstance(ckpt['history'], dict):
+                    for k in history:
+                        if k in ckpt['history']:
+                            history[k] = list(ckpt['history'][k])
             if rank == 0:
                 print(f"  >> Resumed weights successfully! Starting from Epoch {start_epoch:02d} (Best Score: {best_score:.4f})")
+
+            # Fast-forward OneCycleLR scheduler
+            if start_epoch > 1 and start_epoch <= CFG.EPOCHS:
+                steps_to_skip = (start_epoch - 1) * batches_per_epoch
+                for _ in range(steps_to_skip):
+                    try:
+                        scheduler.step()
+                    except Exception:
+                        break
+                if rank == 0:
+                    print(f"  >> Fast-forwarded OneCycleLR by {steps_to_skip} steps (Current LR: {optimizer.param_groups[0]['lr']:.2e})")
         except Exception as e:
             if rank == 0:
                 print(f"  >> Notice: Could not resume from checkpoint ({e}). Starting fresh.")
+
+    # Early exit if fold is already completed
+    if start_epoch > CFG.EPOCHS:
+        if rank == 0:
+            print(f"  >> [Rank 0] Fold {args.fold} has already completed all {CFG.EPOCHS} epochs (Best Score: {best_score:.4f}). Skipping.")
+        if is_distributed:
+            dist.destroy_process_group()
+        return
 
     # Only Rank 0 initializes W&B
     run = None
@@ -737,6 +788,10 @@ def train_ddp():
                         print(f"  >> [Rank 0 Artifact] Uploaded 'resattunet-fold{args.fold}-best' to W&B (Epoch {epoch:02d}, Score: {best_score:.4f})")
                     except Exception as e:
                         print(f"  >> [Rank 0 Artifact] Upload notice: {e}")
+
+        # Distributed barrier to synchronize all ranks before next epoch
+        if is_distributed:
+            dist.barrier()
 
         del train_pbar, train_loader, train_sampler
         gc.collect()
