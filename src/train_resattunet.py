@@ -574,7 +574,7 @@ def train_ddp():
         train_sampler = torch.utils.data.SubsetRandomSampler(sampled_indices)
         train_loader = DataLoader(train_dataset, batch_size=CFG.BATCH_SIZE, sampler=train_sampler, num_workers=0, pin_memory=False)
 
-        train_pbar = tqdm(train_loader, desc=f"Epoch {epoch:02d}/{CFG.EPOCHS:02d} [Rank {rank} Train]", disable=(rank != 0))
+        train_pbar = tqdm(train_loader, desc=f"Epoch {epoch:02d}/{CFG.EPOCHS:02d} [Rank {rank} Train]", disable=(rank != 0), mininterval=15.0)
         for batch_idx, (images, masks) in enumerate(train_pbar):
             images, masks = images.to(device), masks.to(device)
             optimizer.zero_grad()
@@ -690,7 +690,7 @@ def train_ddp():
 
             print(f"Epoch {epoch:02d}/{CFG.EPOCHS:02d} | Time: {epoch_duration:.1f}s (Elapsed: {elapsed_min:.1f}m | ETA: {eta_min:.1f}m) | "
                   f"Train: {avg_train_loss:.4f} | Val: {avg_val_loss:.4f} | "
-                  f"Dice: {fg_dice:.4f} | FP: {fp_score:.4f} | Score: {official:.4f}")
+                  f"Dice: {fg_dice:.4f} | FP: {fp_score:.4f} | Score: {official:.4f}", flush=True)
 
             if run is not None:
                 run.log({
@@ -721,7 +721,7 @@ def train_ddp():
                 }
                 torch.save(save_payload, ckpt_path)
                 del raw_dict, save_payload
-                print(f"  >> [Rank 0] Saved new best Fold {args.fold} model! Score: {best_score:.4f}")
+                print(f"  >> [Rank 0] Saved new best Fold {args.fold} model! Score: {best_score:.4f}", flush=True)
 
                 # Immediate in-loop W&B artifact upload
                 if run is not None:
