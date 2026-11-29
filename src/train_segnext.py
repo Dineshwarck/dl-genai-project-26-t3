@@ -6,6 +6,7 @@ import datetime
 import gc
 import ctypes
 import argparse
+import contextlib
 import numpy as np
 import pandas as pd
 import cv2
@@ -27,6 +28,7 @@ except ImportError:
 # Critical for Kaggle/cloud dual-GPU PCIe setups without NVLink:
 # PCIe P2P direct memory access causes random mid-epoch DMA deadlocks in virtualized hypervisors.
 # Disabling P2P forces NCCL to communicate via shared system memory (SHM), ensuring rock-solid stability.
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["NCCL_P2P_DISABLE"] = "1"
 os.environ["NCCL_IB_DISABLE"] = "1"
 os.environ["NCCL_DEBUG"] = "WARN"
@@ -52,7 +54,8 @@ class CFG:
     IMG_WIDTH = 800
     IN_CHANNELS = 3
     NUM_CLASSES = 4
-    BATCH_SIZE = 16  # Per GPU batch size
+    BATCH_SIZE = 8  # Per GPU batch size (prevents 14.5 GB OOM on Tesla T4)
+    ACCUM_STEPS = 2  # Gradient accumulation: 8 per GPU * 2 GPUs * 2 steps = 32 effective global batch
     EPOCHS = 30
     NUM_FOLDS = 5
     LR = 3e-4
@@ -526,8 +529,8 @@ def train_ddp():
     if rank == 0:
         print("=" * 70)
         print(f"  STARTING 2-GPU DDP TRAINING — SEGNEXT-STEEL FOLD {args.fold + 1}/{args.n_folds} ({CFG.EPOCHS} EPOCHS)")
-        print(f"  World Size: {world_size} GPUs | Master Rank: {rank} | Per-GPU Batch: {CFG.BATCH_SIZE}")
-        print(f"  Effective Global Batch Size: {CFG.BATCH_SIZE * world_size}")
+        print(f"  World Size: {world_size} GPUs | Master Rank: {rank} | Per-GPU Batch: {CFG.BATCH_SIZE} | Accum Steps: {CFG.ACCUM_STEPS}")
+        print(f"  Effective Global Batch Size: {CFG.BATCH_SIZE * world_size * CFG.ACCUM_STEPS}")
         print(f"  Architecture: SegNeXtUNet (MSCAN + Anisotropic Strip Attention)")
         print("=" * 70)
 
@@ -563,7 +566,8 @@ def train_ddp():
 
     samples_per_gpu = len(train_df) // world_size if is_distributed else len(train_df)
     batches_per_epoch = (samples_per_gpu + CFG.BATCH_SIZE - 1) // CFG.BATCH_SIZE
-    total_steps = CFG.EPOCHS * batches_per_epoch
+    opt_steps_per_epoch = (batches_per_epoch + CFG.ACCUM_STEPS - 1) // CFG.ACCUM_STEPS
+    total_steps = CFG.EPOCHS * opt_steps_per_epoch
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
         optimizer, max_lr=CFG.LR, total_steps=total_steps,
         pct_start=0.10, anneal_strategy='cos', div_factor=10.0, final_div_factor=100.0
@@ -622,7 +626,7 @@ def train_ddp():
 
             # Fast-forward OneCycleLR scheduler
             if start_epoch > 1 and start_epoch <= CFG.EPOCHS:
-                steps_to_skip = (start_epoch - 1) * batches_per_epoch
+                steps_to_skip = (start_epoch - 1) * opt_steps_per_epoch
                 for _ in range(steps_to_skip):
                     try:
                         scheduler.step()
@@ -655,8 +659,9 @@ def train_ddp():
                     'n_folds': args.n_folds,
                     'epochs': CFG.EPOCHS,
                     'batch_size_per_gpu': CFG.BATCH_SIZE,
+                    'accum_steps': CFG.ACCUM_STEPS,
                     'world_size': world_size,
-                    'effective_batch_size': CFG.BATCH_SIZE * world_size,
+                    'effective_batch_size': CFG.BATCH_SIZE * world_size * CFG.ACCUM_STEPS,
                     'lr': CFG.LR,
                     'architecture': 'SegNeXtUNet'
                 }
@@ -684,31 +689,41 @@ def train_ddp():
         train_loader = DataLoader(train_dataset, batch_size=CFG.BATCH_SIZE, sampler=train_sampler, num_workers=0, pin_memory=False)
 
         train_pbar = tqdm(train_loader, desc=f"Epoch {epoch:02d}/{CFG.EPOCHS:02d} [Rank {rank} Train]", disable=(rank != 0), mininterval=15.0)
+        optimizer.zero_grad(set_to_none=True)
         for batch_idx, (images, masks) in enumerate(train_pbar):
-            images, masks = images.to(device), masks.to(device)
-            optimizer.zero_grad()
-            with torch.amp.autocast('cuda', enabled=(device.type == 'cuda')):
-                mask_logits, cls_logits = model(images, return_cls=True)
-                mask_loss = criterion(mask_logits, masks)
-                cls_targets = (masks.flatten(2).sum(dim=2) > 0).float()
-                cls_loss = F.binary_cross_entropy_with_logits(cls_logits, cls_targets)
-                total_loss = mask_loss + 0.3 * cls_loss
+            images, masks = images.to(device, non_blocking=True), masks.to(device, non_blocking=True)
+            
+            is_accum_step = ((batch_idx + 1) % CFG.ACCUM_STEPS == 0) or ((batch_idx + 1) == len(train_loader))
+            sync_context = contextlib.nullcontext() if (is_accum_step or not is_distributed) else model.no_sync()
 
-            scaler.scale(total_loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            scaler.step(optimizer)
-            scaler.update()
-            try:
-                scheduler.step()
-            except Exception:
-                pass
-            train_loss += total_loss.item()
+            with sync_context:
+                with torch.amp.autocast('cuda', enabled=(device.type == 'cuda')):
+                    mask_logits, cls_logits = model(images, return_cls=True)
+                    mask_loss = criterion(mask_logits, masks)
+                    cls_targets = (masks.flatten(2).sum(dim=2) > 0).float()
+                    cls_loss = F.binary_cross_entropy_with_logits(cls_logits, cls_targets)
+                    loss_raw = mask_loss + 0.3 * cls_loss
+                    loss_scaled = loss_raw / CFG.ACCUM_STEPS
+
+                scaler.scale(loss_scaled).backward()
+
+            train_loss += loss_raw.item()
+
+            if is_accum_step:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+                try:
+                    scheduler.step()
+                except Exception:
+                    pass
 
             current_lr = optimizer.param_groups[0]['lr']
             if rank == 0:
-                train_pbar.set_postfix({'loss': f"{total_loss.item():.4f}", 'lr': f"{current_lr:.2e}"})
-                loss_val = total_loss.item()
+                train_pbar.set_postfix({'loss': f"{loss_raw.item():.4f}", 'lr': f"{current_lr:.2e}"})
+                loss_val = loss_raw.item()
                 if (batch_idx + 1) % 25 == 0 or (batch_idx + 1) == len(train_loader):
                     if run is not None:
                         global_step = (epoch - 1) * len(train_loader) + (batch_idx + 1)
@@ -718,7 +733,7 @@ def train_ddp():
                             'segnext/step': global_step
                         }, commit=False)
 
-            del images, masks, mask_logits, cls_logits, mask_loss, cls_targets, cls_loss, total_loss
+            del images, masks, mask_logits, cls_logits, mask_loss, cls_targets, cls_loss, loss_raw, loss_scaled
 
         avg_train_loss = train_loss / len(train_loader)
 
