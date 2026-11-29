@@ -676,3 +676,243 @@ class PretrainedResNet34UNet(nn.Module):
     # Alias for compatibility
     def get_parameter_groups(self, lr_encoder: float = 1e-5, lr_decoder: float = 1e-4, weight_decay: float = 1e-4):
         return self.get_paramter_groups(lr_encoder=lr_encoder, lr_decoder=lr_decoder, weight_decay=weight_decay)
+
+
+# ==============================================================================
+# Model Architecture 4: SegNeXt-Steel (MSCAN-UNet from scratch)
+# ==============================================================================
+
+class LayerNorm2d(nn.Module):
+    """Channel-first LayerNorm for 2D spatial feature maps: (B, C, H, W)."""
+    def __init__(self, channels, eps=1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(channels))
+        self.bias = nn.Parameter(torch.zeros(channels))
+        self.eps = eps
+
+    def forward(self, x):
+        u = x.mean(1, keepdim=True)
+        s = (x - u).pow(2).mean(1, keepdim=True)
+        x = (x - u) / torch.sqrt(s + self.eps)
+        return self.weight[:, None, None] * x + self.bias[:, None, None]
+
+
+class MultiScaleConvolutionalAttention(nn.Module):
+    """Multi-Scale Convolutional Attention (MSCA) module adapted for steel sheets (128x800).
+    
+    Decomposes large receptive fields into depthwise strip convolutions:
+      - Local spatial context: 5x5 DW-Conv
+      - Branch 1 (Micro-scale): 1x7 and 7x1 DW-Conv
+      - Branch 2 (Meso-scale strip): 1x15 and 15x1 DW-Conv
+      - Branch 3 (Anisotropic horizontal run): 1x31 and 7x1 DW-Conv (captures long crazing/tears)
+      - Channel mixing: 1x1 Conv
+    """
+    def __init__(self, channels):
+        super().__init__()
+        self.conv0 = nn.Conv2d(channels, channels, kernel_size=5, padding=2, groups=channels)
+
+        # Scale 1: 7x7 decomposed strip
+        self.conv0_1 = nn.Conv2d(channels, channels, kernel_size=(1, 7), padding=(0, 3), groups=channels)
+        self.conv0_2 = nn.Conv2d(channels, channels, kernel_size=(7, 1), padding=(3, 0), groups=channels)
+
+        # Scale 2: 15x15 decomposed strip
+        self.conv1_1 = nn.Conv2d(channels, channels, kernel_size=(1, 15), padding=(0, 7), groups=channels)
+        self.conv1_2 = nn.Conv2d(channels, channels, kernel_size=(15, 1), padding=(7, 0), groups=channels)
+
+        # Scale 3: Anisotropic 31x7 strip tailored for 128x800 rectangular defects
+        self.conv2_1 = nn.Conv2d(channels, channels, kernel_size=(1, 31), padding=(0, 15), groups=channels)
+        self.conv2_2 = nn.Conv2d(channels, channels, kernel_size=(7, 1), padding=(3, 0), groups=channels)
+
+        self.conv3 = nn.Conv2d(channels, channels, kernel_size=1)
+
+    def forward(self, x):
+        u = x.clone()
+        attn = self.conv0(x)
+        attn_0 = self.conv0_2(self.conv0_1(attn))
+        attn_1 = self.conv1_2(self.conv1_1(attn))
+        attn_2 = self.conv2_2(self.conv2_1(attn))
+        attn = attn + attn_0 + attn_1 + attn_2
+        attn = self.conv3(attn)
+        return u * attn
+
+
+class MixFFN(nn.Module):
+    """Convolutional Feed-Forward Network with 3x3 depthwise convolution."""
+    def __init__(self, in_features, hidden_features=None, drop=0.0):
+        super().__init__()
+        hidden_features = hidden_features or in_features * 4
+        self.fc1 = nn.Conv2d(in_features, hidden_features, kernel_size=1)
+        self.dwconv = nn.Conv2d(hidden_features, hidden_features, kernel_size=3, padding=1, groups=hidden_features)
+        self.act = nn.GELU()
+        self.fc2 = nn.Conv2d(hidden_features, in_features, kernel_size=1)
+        self.drop = nn.Dropout(drop)
+
+    def forward(self, x):
+        x = self.fc1(x)
+        x = self.dwconv(x)
+        x = self.act(x)
+        x = self.drop(x)
+        x = self.fc2(x)
+        x = self.drop(x)
+        return x
+
+
+class MSCANBlock(nn.Module):
+    """SegNeXt MSCAN Block: Pre-Norm LayerNorm + MSCA + Pre-Norm LayerNorm + MixFFN."""
+    def __init__(self, channels, mlp_ratio=4.0, drop=0.0):
+        super().__init__()
+        self.norm1 = LayerNorm2d(channels)
+        self.attn = MultiScaleConvolutionalAttention(channels)
+        self.norm2 = LayerNorm2d(channels)
+        self.mlp = MixFFN(channels, hidden_features=int(channels * mlp_ratio), drop=drop)
+
+    def forward(self, x):
+        x = x + self.attn(self.norm1(x))
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+
+class OverlappingPatchEmbed(nn.Module):
+    """Overlapping patch embedding for smooth edge preserving downsampling."""
+    def __init__(self, in_channels, embed_dim, stride=2):
+        super().__init__()
+        self.proj = nn.Conv2d(
+            in_channels, embed_dim,
+            kernel_size=3,
+            stride=stride,
+            padding=1
+        )
+        self.norm = LayerNorm2d(embed_dim)
+
+    def forward(self, x):
+        x = self.proj(x)
+        x = self.norm(x)
+        return x
+
+
+class SegNeXtUNet(nn.Module):
+    """SegNeXt-Steel: SOTA Multi-Scale Convolutional Attention U-Net built from scratch.
+    
+    Combines:
+      - 4-Stage Hierarchical MSCAN Encoder with Anisotropic Multi-Scale Strip Attention
+      - Auxiliary Anomaly Classification Head for Stage 1 Consensus Gating
+      - Symmetrical Progressive Decoder with scSE Skip Connection Refinement
+    """
+    def __init__(self, in_channels=3, out_channels=4, embed_dims=[64, 128, 256, 512], depths=[2, 2, 4, 2]):
+        super().__init__()
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+
+        # Dynamic 1ch/3ch grayscale adaptation stem
+        self.stem_conv = nn.Conv2d(in_channels, embed_dims[0], kernel_size=3, stride=1, padding=1)
+        self.stem_norm = LayerNorm2d(embed_dims[0])
+
+        # Stage 1: (B, 64, 128, 800) -> (B, 64, 64, 400)
+        self.down1 = OverlappingPatchEmbed(embed_dims[0], embed_dims[0], stride=2)
+        self.stage1 = nn.Sequential(*[MSCANBlock(embed_dims[0]) for _ in range(depths[0])])
+
+        # Stage 2: (B, 64, 64, 400) -> (B, 128, 32, 200)
+        self.down2 = OverlappingPatchEmbed(embed_dims[0], embed_dims[1], stride=2)
+        self.stage2 = nn.Sequential(*[MSCANBlock(embed_dims[1]) for _ in range(depths[1])])
+
+        # Stage 3: (B, 128, 32, 200) -> (B, 256, 16, 100)
+        self.down3 = OverlappingPatchEmbed(embed_dims[1], embed_dims[2], stride=2)
+        self.stage3 = nn.Sequential(*[MSCANBlock(embed_dims[2]) for _ in range(depths[2])])
+
+        # Stage 4: (B, 256, 16, 100) -> (B, 512, 8, 50)
+        self.down4 = OverlappingPatchEmbed(embed_dims[2], embed_dims[3], stride=2)
+        self.stage4 = nn.Sequential(*[MSCANBlock(embed_dims[3]) for _ in range(depths[3])])
+
+        # Auxiliary Classification Head (Stage 4 Bottleneck)
+        self.cls_head = nn.Sequential(
+            nn.AdaptiveAvgPool2d((1, 1)),
+            nn.Flatten(),
+            nn.Linear(embed_dims[3], 128),
+            nn.GELU(),
+            nn.Dropout(0.3),
+            nn.Linear(128, out_channels)
+        )
+
+        # Symmetrical Progressive Decoder with scSE Skip Connection Refinement
+        # Up 4: (B, 512, 8, 50) -> (B, 256, 16, 100)
+        self.up4 = nn.ConvTranspose2d(embed_dims[3], embed_dims[2], kernel_size=2, stride=2)
+        self.dec_fuse4 = nn.Sequential(
+            nn.Conv2d(embed_dims[2] + embed_dims[2], embed_dims[2], kernel_size=3, padding=1),
+            LayerNorm2d(embed_dims[2]),
+            nn.GELU(),
+            scSEBlock(embed_dims[2])
+        )
+
+        # Up 3: (B, 256, 16, 100) -> (B, 128, 32, 200)
+        self.up3 = nn.ConvTranspose2d(embed_dims[2], embed_dims[1], kernel_size=2, stride=2)
+        self.dec_fuse3 = nn.Sequential(
+            nn.Conv2d(embed_dims[1] + embed_dims[1], embed_dims[1], kernel_size=3, padding=1),
+            LayerNorm2d(embed_dims[1]),
+            nn.GELU(),
+            scSEBlock(embed_dims[1])
+        )
+
+        # Up 2: (B, 128, 32, 200) -> (B, 64, 64, 400)
+        self.up2 = nn.ConvTranspose2d(embed_dims[1], embed_dims[0], kernel_size=2, stride=2)
+        self.dec_fuse2 = nn.Sequential(
+            nn.Conv2d(embed_dims[0] + embed_dims[0], embed_dims[0], kernel_size=3, padding=1),
+            LayerNorm2d(embed_dims[0]),
+            nn.GELU(),
+            scSEBlock(embed_dims[0])
+        )
+
+        # Up 1: (B, 64, 64, 400) -> (B, 64, 128, 800)
+        self.up1 = nn.ConvTranspose2d(embed_dims[0], embed_dims[0], kernel_size=2, stride=2)
+        self.dec_fuse1 = nn.Sequential(
+            nn.Conv2d(embed_dims[0], embed_dims[0], kernel_size=3, padding=1),
+            LayerNorm2d(embed_dims[0]),
+            nn.GELU(),
+            scSEBlock(embed_dims[0])
+        )
+
+        # Final 1x1 Projection
+        self.final_conv = nn.Conv2d(embed_dims[0], out_channels, kernel_size=1)
+
+    def forward(self, x, return_cls=False):
+        # Dynamic 1ch/3ch grayscale input adaptation
+        if x.size(1) == 1 and self.in_channels == 3:
+            x = x.repeat(1, 3, 1, 1)
+        elif x.size(1) == 3 and self.in_channels == 1:
+            x = x.mean(dim=1, keepdim=True)
+
+        # Stem & Stage 1: (B, 64, 64, 400)
+        stem = self.stem_norm(self.stem_conv(x))
+        s1 = self.stage1(self.down1(stem))
+
+        # Stage 2: (B, 128, 32, 200)
+        s2 = self.stage2(self.down2(s1))
+
+        # Stage 3: (B, 256, 16, 100)
+        s3 = self.stage3(self.down3(s2))
+
+        # Stage 4: (B, 512, 8, 50)
+        s4 = self.stage4(self.down4(s3))
+
+        # Optional classification logits from bottleneck
+        cls_logits = None
+        if return_cls or self.training:
+            cls_logits = self.cls_head(s4)
+
+        # Decoder with progressive scSE skip connections
+        d4 = self.up4(s4)
+        d4 = self.dec_fuse4(torch.cat([d4, s3], dim=1))
+
+        d3 = self.up3(d4)
+        d3 = self.dec_fuse3(torch.cat([d3, s2], dim=1))
+
+        d2 = self.up2(d3)
+        d2 = self.dec_fuse2(torch.cat([d2, s1], dim=1))
+
+        d1 = self.up1(d2)
+        d1 = self.dec_fuse1(d1)
+
+        mask_logits = self.final_conv(d1)
+
+        if return_cls:
+            return mask_logits, cls_logits
+        return mask_logits
