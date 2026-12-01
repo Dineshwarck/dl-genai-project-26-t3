@@ -12,16 +12,16 @@
 
 ## 1. Abstract / Executive Summary
 
-In high-speed flat steel production, continuous industrial casting and rolling lines process cold-rolled strip steel at velocities exceeding 20 meters per second. Automated surface inspection systems are critical to detect, classify, and localize micro-structural flaws before coils undergo subsequent galvanization or shipment. In this project, we formulate automated surface quality control as a high-resolution, multi-class semantic segmentation challenge on the Kaggle *Industrial Surface Defect Detection* benchmark (11,393 unique strip images, 45,572 annotation pairs at native $128 \times 800$ resolution).
+In high-speed flat steel production, continuous industrial casting and rolling lines process cold-rolled strip steel at velocities exceeding 20 meters per second. Automated surface inspection systems are critical to detect, classify, and localize micro-structural flaws before coils undergo subsequent galvanization or shipment. In this project, I formulate automated surface quality control as a high-resolution, multi-class semantic segmentation challenge on the Kaggle *Industrial Surface Defect Detection* benchmark (11,393 unique strip images, 45,572 annotation pairs at native $128 \times 800$ resolution).
 
-We systematically design, implement, and benchmark **three distinct deep learning segmentation architectures**:
+I systematically designed, implemented, and benchmarked **three distinct deep learning segmentation architectures**:
 1. **Model 1 (Baseline Custom ScratchUNet):** A classical 4-stage encoder-decoder convolutional network trained entirely from scratch (31.35M parameters) with standard `DoubleConv` blocks and an auxiliary classification head.
 2. **Model 2 (Advanced Custom ResAttentionUNet — Flagship 5-Fold CV Model):** An advanced domain-tailored architecture built from scratch (18.26M parameters) incorporating residual spatial-and-channel squeeze-and-excitation (`scSE`) blocks, a 512-channel Atrous Spatial Pyramid Pooling (`ASPPBottleneck`, rates 6, 12, 18) bottleneck, additive Attention Gates on all four skip pathways, and an auxiliary classification head.
 3. **Model 3 (Pretrained Transfer Learning Model — PretrainedResNet34UNet):** A hybrid transfer learning architecture (24.43M parameters) employing an ImageNet-pretrained ResNet-34 backbone with a custom symmetrical U-Net decoder, trained via a 2-phase progressive fine-tuning schedule (frozen warmup followed by discriminative layer-wise learning rates).
 
 All architectures were trained using a multi-task composite loss (**ComboLoss: 5.0x Focal Loss + Soft Dice Overlap Loss + 0.3x Auxiliary Binary Cross-Entropy**) coupled with defect-aware weighted sampling to resolve severe foreground-background and class imbalance (>50% completely defect-free strips, with rare defects representing <1% of pixels). In the final production notebook (`notebooks/final_notebook.ipynb`), Models 1 and 3 and the Stage 1 classifier training cells are preserved as commented reference blocks so that end-to-end execution focuses on **5-Fold Stratified Cross-Validation (30 epochs/fold)** of `ResAttentionUNet` across dual T4 GPUs via Distributed Data Parallel (DDP).
 
-Our final inference pipeline integrates **5-Fold Cross-Validation Ensembling**, **4-Way Test-Time Augmentation (TTA)**, a **Two-Stage Consensus Classifier Ensemble**, **Soft Quadratic Gating**, and **calibrated connected-component area filtering**. Our top-performing model, **ResAttentionUNet**, achieved a **Single-Fold Validation Official Score of 0.7191** (improving from **0.65905** single-fold to an all-time personal best of **0.67358 on the Kaggle Public Leaderboard** with the 5-Fold CV ensemble), outperforming standard transfer learning baselines while requiring 42% fewer parameters than the baseline Scratch U-Net.
+My final inference pipeline integrates **5-Fold Cross-Validation Ensembling**, **4-Way Test-Time Augmentation (TTA)**, a **Two-Stage Consensus Classifier Ensemble**, **Soft Quadratic Gating**, and **calibrated connected-component area filtering**. My top-performing model, **ResAttentionUNet**, achieved a **Single-Fold Validation Official Score of 0.7191** (improving from **0.65905** single-fold to an all-time personal best of **0.67358 on the Kaggle Public Leaderboard** with the 5-Fold CV ensemble), outperforming standard transfer learning baselines while requiring 42% fewer parameters than the baseline Scratch U-Net.
 
 ---
 
@@ -88,10 +88,10 @@ defect_b : [███] 313 (4.3%) -> Critical Minority Class
 ```
 
 ### 3.3 Data Preprocessing
-1. **Fortran-Order Run-Length Decoding:** The competition represents binary masks as whitespace-delimited 1-based start-length pairs in column-major (Fortran) order. We implemented `rle_to_mask(rle_string, height=128, width=800)` with strict boundary clipping at $102,400$ to prevent array indexing overflows:
+1. **Fortran-Order Run-Length Decoding:** The competition represents binary masks as whitespace-delimited 1-based start-length pairs in column-major (Fortran) order. I implemented `rle_to_mask(rle_string, height=128, width=800)` with strict boundary clipping at $102,400$ to prevent array indexing overflows:
    $$\text{flat\_idx} \in [0, 102399], \quad \text{Mask}(h, w) = \text{flat\_mask}[w \cdot 128 + h]$$
 2. **Defect-Aware 5-Fold Stratified Cross-Validation:** A 5-fold `StratifiedKFold` split (`CFG.NUM_FOLDS = 5`) was constructed on the multi-label defect combination signature (e.g., `clean`, `a`, `c`, `c+d`, `rare_other` for combinations with $<5$ occurrences), yielding 9,114 training images and 2,279 validation images per fold (9,115 / 2,278 on Folds 3–4) with matched defect ratios across all 5 folds.
-3. **Defect-Aware Weighted Random Sampler:** Unweighted mini-batches would frequently contain zero instances of `defect_b`. We calculated sampling weights per image based on the rarest defect present:
+3. **Defect-Aware Weighted Random Sampler:** Unweighted mini-batches would frequently contain zero instances of `defect_b`. I calculated sampling weights per image based on the rarest defect present:
    $$W(img) = \max_{c \in img} w_c, \quad w_{\text{clean}} = 0.2, \; w_a = 4.0, \; w_b = 12.0, \; w_c = 1.2, \; w_d = 1.5$$
    This guaranteed that every mini-batch of 16 images included representation of rare edge cracks.
 
@@ -111,13 +111,13 @@ To preserve physical realism on the rolling line while regularizing the models a
 *(Adapting the general feature representation guideline to Computer Vision & Semantic Segmentation)*
 
 ### 4.1 Primary Representation Selection: Native $128 \times 800$ Resolution
-Standard computer vision architectures (e.g., ImageNet models) default to square inputs ($224 \times 224$ or $512 \times 512$). In our pipeline, we strictly preserve the **native $128 \times 800$ canvas**:
+Standard computer vision architectures (e.g., ImageNet models) default to square inputs ($224 \times 224$ or $512 \times 512$). In my pipeline, I strictly preserve the **native $128 \times 800$ canvas**:
 - **Aspect Ratio Fidelity:** Industrial steel strips have an intrinsic aspect ratio of $1:6.25$. Interpolating this non-square canvas into a $256 \times 256$ square causes massive horizontal compression ($3.125\times$).
 - **Preservation of Fine Longitudinal Flaws:** Defect B (edge tears) has a median width of less than 12 pixels. Severe horizontal downsampling merges micro-cracks into background grain noise, destroying spatial continuity.
 - **Zero Interpolation Artifacts:** Operating at $128 \times 800$ allows direct 1-to-1 mapping from model logits to RLE strings, completely eliminating boundary dilation and stair-stepping artifacts caused by post-hoc mask resizing.
 
 ### 4.2 Implementation & Memory Profiling
-Tensor transformations through our forward inference pipeline maintain the following memory profile:
+Tensor transformations through the forward inference pipeline maintain the following memory profile:
 
 | Pipeline Stage | Variable | Tensor Shape | PyTorch Dtype | Memory per Batch ($B=16$) |
 | :--- | :---: | :---: | :---: | :---: |
@@ -126,7 +126,7 @@ Tensor transformations through our forward inference pipeline maintain the follo
 | **Thresholded Boolean** | `raw_mask` | $(16, 4, 128, 800)$ | `torch.bool` | $6.55\text{ MB}$ |
 | **Processed Binary Mask**| `mask_uint8` | $(128, 800)$ | `np.uint8` | $0.10\text{ MB / image-class}$ |
 
-To prevent memory leaks on Kaggle containers, we enforced single-threaded OpenCV (`cv2.setNumThreads(0)`), disabled OpenCL buffers (`cv2.ocl.setUseOpenCL(False)`), applied Linux glibc allocation tunings (`mallopt(-100, 0)`), and wrapped all inference loops in `torch.inference_mode()`.
+To prevent memory leaks on Kaggle containers, I enforced single-threaded OpenCV (`cv2.setNumThreads(0)`), disabled OpenCL buffers (`cv2.ocl.setUseOpenCL(False)`), applied Linux glibc allocation tunings (`mallopt(-100, 0)`), and wrapped all inference loops in `torch.inference_mode()`.
 
 ### 4.3 Experimental Comparison: Native Canvas vs. Square Downsampling
 - **Downsampled Input ($256 \times 256$):** Showed an initial 18% speedup in forward-pass latency, but validation Foreground Dice on `defect_b` collapsed by **$-0.142$** due to loss of micro-tear resolution.
@@ -136,7 +136,7 @@ To prevent memory leaks on Kaggle containers, we enforced single-threaded OpenCV
 
 ## 5. Modeling & Experimentation
 
-In accordance with project guidelines, we developed and benchmarked **three distinct model architectures**: two built from scratch and one transfer-learning pretrained model.
+In accordance with project guidelines, I developed and benchmarked **three distinct model architectures**: two built from scratch and one transfer-learning pretrained model.
 
 ```
 +-----------------------------------------------------------------------------------------+
@@ -407,7 +407,7 @@ The progression of `ResAttentionUNet` from $0.62410$ (standalone) to $0.65905$ (
 ### 7.2 Challenges Faced & Engineering Solutions
 - **Severe Foreground-Background Imbalance:** Solved using a hybrid ComboLoss (Focal Loss down-weighting clean pixels, Soft Dice optimizing region overlap).
 - **Extreme Class Sparsity on Defect B (4.3%):** Solved via defect-aware stratified sampling with 12x oversampling on rare defect instances.
-- **Kaggle Kernel Memory Exhaustion (Exit Code 137) & Multi-GPU Acceleration:** Standard multi-threading via `torch.nn.DataParallel` was found to leak host RAM catastrophically across POSIX worker threads due to Linux glibc multi-arena heap fragmentation (accumulating up to 28 GB of `VmData` across epochs). Instead of resorting to slow single-GPU execution for our flagship model, we architected a production-grade **2-GPU Distributed Data Parallel (DDP)** pipeline launched via `torchrun` with true process isolation (one independent OS process per GPU). Paired with Linux allocator tuning (`MALLOC_ARENA_MAX=2`, `MALLOC_TRIM_THRESHOLD_=65536`), OpenCV thread pooling suppression (`cv2.setNumThreads(0)`), and epoch-wise `malloc_trim(0)`, this eliminated GIL contention and host RAM leaks ($<4\text{ GB}$ peak memory), enabling full 40-epoch high-throughput training across both NVIDIA Tesla T4 GPUs without memory crashes.
+- **Kaggle Kernel Memory Exhaustion (Exit Code 137) & Multi-GPU Acceleration:** Standard multi-threading via `torch.nn.DataParallel` was found to leak host RAM catastrophically across POSIX worker threads due to Linux glibc multi-arena heap fragmentation (accumulating up to 28 GB of `VmData` across epochs). Instead of resorting to slow single-GPU execution for my flagship model, I architected a production-grade **2-GPU Distributed Data Parallel (DDP)** pipeline launched via `torchrun` with true process isolation (one independent OS process per GPU). Paired with Linux allocator tuning (`MALLOC_ARENA_MAX=2`, `MALLOC_TRIM_THRESHOLD_=65536`), OpenCV thread pooling suppression (`cv2.setNumThreads(0)`), and epoch-wise `malloc_trim(0)`, this eliminated GIL contention and host RAM leaks ($<4\text{ GB}$ peak memory), enabling full 40-epoch high-throughput training across both NVIDIA Tesla T4 GPUs without memory crashes.
 
 ### 7.3 Actionable Areas for Future Improvement
 1. **Anisotropic / Strip-Attention Backbones:** Explore multi-scale strip-convolution architectures (e.g., MSCAN / SegNeXt-style encoders) or transformer-hybrid decoders tailored to extreme $1:6.25$ sheet aspect ratios.
