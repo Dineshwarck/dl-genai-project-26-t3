@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 520" width="100%" height="100%" style="background:#ffffff; font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;">
 <rect width="980" height="520" fill="#ffffff" />
 <rect x="90" y="75" width="630" height="370" fill="#f8fafc" rx="4" />
-<text x="405.0" y="32" text-anchor="middle" font-size="18" font-weight="bold" fill="#0f172a">W&B Validation Foreground Dice Progression</text>
+<text x="405.0" y="32" text-anchor="middle" font-size="18" font-weight="bold" fill="#0f172a">W&amp;B Validation Foreground Dice Progression</text>
 <text x="405.0" y="52" text-anchor="middle" font-size="12" fill="#64748b">Mean Foreground Dice on Ground-Truth Defect Pixels Across Classes</text>
 <line x1="90" y1="445.0" x2="720" y2="445.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3" />
 <text x="78" y="449.0" text-anchor="end" font-size="11" font-weight="500" fill="#64748b">0.10</text>

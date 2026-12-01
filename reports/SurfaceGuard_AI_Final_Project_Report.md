@@ -4,7 +4,7 @@
 **Course:** BSDA2001P — Introduction to Deep Learning and Generative AI  
 **Project Title:** SurfaceGuard AI: Multi-Class Semantic Segmentation and Two-Stage Defect Governance on Industrial Steel Surfaces  
 **Author / Student:** Dineshwar Kubendiran  
-**Reference Base Notebook:** `notebooks/final_notebook.ipynb` (Milestone 3 / SurfaceGuard AI Pipeline)  
+**Reference Base Notebook:** `notebooks/final_notebook.ipynb` (5-Fold CV & Two-Stage Ensemble Pipeline)  
 **Experiment Tracking:** Weights & Biases (`dineshwar-developer-indian-institute-of-technology / 24F2004781-t32026`)  
 **Date:** November 2026  
 
@@ -16,12 +16,12 @@ In high-speed flat steel production, continuous industrial casting and rolling l
 
 We systematically design, implement, and benchmark **three distinct deep learning segmentation architectures**:
 1. **Model 1 (Baseline Custom ScratchUNet):** A classical 4-stage encoder-decoder convolutional network trained entirely from scratch (31.35M parameters) with standard `DoubleConv` blocks and an auxiliary classification head.
-2. **Model 2 (Advanced Custom ResAttentionUNet):** An advanced domain-tailored architecture built from scratch (18.26M parameters) incorporating residual spatial-and-channel squeeze-and-excitation (`scSE`) blocks, Atrous Spatial Pyramid Pooling (ASPP) with anisotropic rectangular strip convolutions ($1 \times 5$ and $5 \times 1$) tailored to elongated steel defects, additive Attention Gates on skip pathways, and deep supervision.
+2. **Model 2 (Advanced Custom ResAttentionUNet — Flagship 5-Fold CV Model):** An advanced domain-tailored architecture built from scratch (18.26M parameters) incorporating residual spatial-and-channel squeeze-and-excitation (`scSE`) blocks, a 512-channel Atrous Spatial Pyramid Pooling (`ASPPBottleneck`, rates 6, 12, 18) bottleneck, additive Attention Gates on all four skip pathways, and an auxiliary classification head.
 3. **Model 3 (Pretrained Transfer Learning Model — PretrainedResNet34UNet):** A hybrid transfer learning architecture (24.43M parameters) employing an ImageNet-pretrained ResNet-34 backbone with a custom symmetrical U-Net decoder, trained via a 2-phase progressive fine-tuning schedule (frozen warmup followed by discriminative layer-wise learning rates).
 
-All architectures were trained using a multi-task composite loss (**ComboLoss: Focal Loss + Soft Dice Overlap Loss + Auxiliary Binary Cross-Entropy**) coupled with defect-aware weighted sampling to resolve severe foreground-background and class imbalance (>50% completely defect-free strips, with rare defects representing <1% of pixels). 
+All architectures were trained using a multi-task composite loss (**ComboLoss: 5.0x Focal Loss + Soft Dice Overlap Loss + 0.3x Auxiliary Binary Cross-Entropy**) coupled with defect-aware weighted sampling to resolve severe foreground-background and class imbalance (>50% completely defect-free strips, with rare defects representing <1% of pixels). In the final production notebook (`notebooks/final_notebook.ipynb`), Models 1 and 3 and the Stage 1 classifier training cells are preserved as commented reference blocks so that end-to-end execution focuses on **5-Fold Stratified Cross-Validation (30 epochs/fold)** of `ResAttentionUNet` across dual T4 GPUs via Distributed Data Parallel (DDP).
 
-Our final inference pipeline integrates **4-Way Test-Time Augmentation (TTA)**, a **Two-Stage Consensus Classifier Ensemble**, **Soft Quadratic Gating**, and **calibrated connected-component area filtering**. Our top-performing model, **ResAttentionUNet**, achieved a **Validation Foreground Dice of 0.7191** and an **Official Competition Composite Score of 0.7191**, translating to an all-time personal best of **0.65905 on the Kaggle Public Leaderboard**, outperforming standard transfer learning baselines while requiring 42% fewer parameters than the baseline Scratch U-Net.
+Our final inference pipeline integrates **5-Fold Cross-Validation Ensembling**, **4-Way Test-Time Augmentation (TTA)**, a **Two-Stage Consensus Classifier Ensemble**, **Soft Quadratic Gating**, and **calibrated connected-component area filtering**. Our top-performing model, **ResAttentionUNet**, achieved a **Single-Fold Validation Official Score of 0.7191** (improving from **0.65905** single-fold to an all-time personal best of **0.67358 on the Kaggle Public Leaderboard** with the 5-Fold CV ensemble), outperforming standard transfer learning baselines while requiring 42% fewer parameters than the baseline Scratch U-Net.
 
 ---
 
@@ -90,17 +90,19 @@ defect_b : [███] 313 (4.3%) -> Critical Minority Class
 ### 3.3 Data Preprocessing
 1. **Fortran-Order Run-Length Decoding:** The competition represents binary masks as whitespace-delimited 1-based start-length pairs in column-major (Fortran) order. We implemented `rle_to_mask(rle_string, height=128, width=800)` with strict boundary clipping at $102,400$ to prevent array indexing overflows:
    $$\text{flat\_idx} \in [0, 102399], \quad \text{Mask}(h, w) = \text{flat\_mask}[w \cdot 128 + h]$$
-2. **Defect-Aware Stratified Split:** An 80/20 train/validation split was stratified on the multi-label defect combination signature (e.g., `clean`, `a`, `c`, `c+d`, `rare_other` for combinations with $<3$ occurrences), yielding 9,114 training images and 2,279 validation images with matched defect ratios.
+2. **Defect-Aware 5-Fold Stratified Cross-Validation:** A 5-fold `StratifiedKFold` split (`CFG.NUM_FOLDS = 5`) was constructed on the multi-label defect combination signature (e.g., `clean`, `a`, `c`, `c+d`, `rare_other` for combinations with $<5$ occurrences), yielding 9,114 training images and 2,279 validation images per fold (9,115 / 2,278 on Folds 3–4) with matched defect ratios across all 5 folds.
 3. **Defect-Aware Weighted Random Sampler:** Unweighted mini-batches would frequently contain zero instances of `defect_b`. We calculated sampling weights per image based on the rarest defect present:
    $$W(img) = \max_{c \in img} w_c, \quad w_{\text{clean}} = 0.2, \; w_a = 4.0, \; w_b = 12.0, \; w_c = 1.2, \; w_d = 1.5$$
    This guaranteed that every mini-batch of 16 images included representation of rare edge cracks.
 
 ### 3.4 Data Augmentation
-To preserve physical realism on the rolling line while regularizing the models, augmentations were applied synchronously to images and masks:
+To preserve physical realism on the rolling line while regularizing the models against illumination shifts and localized occlusions, synchronous spatial and photometric augmentations (`get_transforms()`) were applied to images and masks:
 - **Horizontal Flipping (`p=0.5`):** Invariant under conveyor belt travel direction reversal.
 - **Vertical Flipping (`p=0.5`):** Flips top-to-bottom strip edges; preserves defect physical features.
-- **Photometric Jitter (`p=0.2`):** Random brightness ($\pm 10\%$) and contrast ($\pm 10\%$) adjustments simulating optical line-scan illumination fluctuations.
-- *Rotations were explicitly omitted:* 90-degree rotations would violate the native $128 \times 800$ canvas aspect ratio and distort the vertical rolling mill grain structure.
+- **Bounded Affine Perturbations (`p=0.5`):** Small-range scaling (`0.9` to `1.1`), translation ($\pm 5\%$), and minor tilt rotation ($\pm 15^\circ$) with reflection padding (`cv2.BORDER_REFLECT`) to simulate camera alignment jitter without distorting the $128 \times 800$ canvas.
+- **Photometric Jitter & Contrast Normalization:** `RandomBrightnessContrast` ($\pm 25\%$, `p=0.5`) and `CLAHE` (`clip_limit=2.0`, `tile_grid_size=(8, 8)`, `p=0.5`) to normalize uneven optical line-scan illumination.
+- **Regularization (`CoarseDropout` & `GaussNoise`):** Random rectangular occlusion (`p=0.3`, 1–6 holes) and sensor Gaussian noise (`p=0.2`) to prevent overfitting to surface grain.
+- *90-degree rotations were explicitly omitted* because they would violate the native $128 \times 800$ canvas aspect ratio.
 
 ---
 
@@ -179,16 +181,16 @@ In accordance with project guidelines, we developed and benchmarked **three dist
 #### 5.2.1 Architecture
 `ResAttentionUNet` is an advanced, domain-specialized architecture engineered from scratch to resolve the specific geometric and signal-to-noise challenges of cold-rolled steel inspection:
 
-1. **Residual scSE Blocks (`ResBlock_scSE`):** Every encoder and decoder stage replaces standard convolutions with residual skip connections and **Concurrent Spatial and Channel Squeeze-and-Excitation (`scSE`)** modules:
-   - *Channel Squeeze-and-Excitation ($sSE$):* Squeezes spatial dimensions via global average pooling, passing through a bottleneck MLP to recalibrate feature channels according to defect relevance.
-   - *Spatial Squeeze-and-Excitation ($cSE$):* Compresses channel dimensions via a $1 \times 1$ convolution and sigmoid activation to produce a spatial importance map, emphasizing active defect regions and suppressing clean steel textures.
-2. **Atrous Spatial Pyramid Pooling (ASPP) with Rectangular Strip Convolutions:** The bottleneck incorporates multi-rate dilated convolutions alongside anisotropic rectangular kernels:
-   $$\text{Branch}_1: 1\times 1 \text{ Conv}, \quad \text{Branch}_2: 3\times 3 \text{ Conv } (r=2), \quad \text{Branch}_3: 1\times 5 \text{ Strip Conv}, \quad \text{Branch}_4: 5\times 1 \text{ Strip Conv}$$
-   These rectangular kernels match the physical aspect ratio of longitudinal roll scratches and horizontal oxidation patches.
-3. **Additive Attention Gates (`AttentionGate`):** Placed on every skip connection between the encoder and decoder. The gate uses coarse gating signals $\mathbf{g}$ from the lower decoder stage to compute attention coefficients $\alpha \in [0, 1]$, filtering out background noise before spatial concatenation:
+1. **Residual scSE Blocks (`ResBlockWithscSE`):** Every encoder and decoder stage replaces standard convolutions with residual skip connections and **Concurrent Spatial and Channel Squeeze-and-Excitation (`scSEBlock`)** modules:
+   - *Channel Squeeze-and-Excitation ($cSE$):* Squeezes spatial dimensions via global average pooling, passing through a bottleneck $1 \times 1$ conv MLP to recalibrate feature channels according to defect relevance.
+   - *Spatial Squeeze-and-Excitation ($sSE$):* Compresses channel dimensions via a $1 \times 1$ convolution and sigmoid activation to produce a spatial importance map, emphasizing active defect regions and suppressing clean steel textures.
+2. **Atrous Spatial Pyramid Pooling (`ASPPBottleneck`, rates 6, 12, 18):** Placed after Stage 4 (`pool4`), the 512-channel bottleneck captures multi-scale spatial context across wide steel sheets using five parallel branches:
+   $$\text{Branch}_0: 1\times 1 \text{ Conv}, \quad \text{Branch}_{1..3}: 3\times 3 \text{ Atrous Conv } (r \in \{6, 12, 18\}), \quad \text{Branch}_4: \text{Global Avg Pool} \to 1\times 1 \text{ Conv}$$
+   The concatenated 2,560-channel representation is projected back to 512 channels with `Dropout2d(0.3)`.
+3. **Additive Attention Gates (`AttentionBlock`):** Placed on all four skip connections between the encoder and decoder (`att4`, `att3`, `att2`, `att1`). Each gate uses coarse gating signals $\mathbf{g}$ from the decoder upsampling stage to compute attention coefficients $\alpha \in [0, 1]$, filtering out background noise before spatial concatenation:
    $$\alpha = \sigma\left(\psi^T \left( \text{ReLU}(W_x^T \mathbf{x} + W_g^T \mathbf{g} + b) \right)\right)$$
-4. **Deep Supervision:** Auxiliary $1 \times 1$ segmentation heads at decoder stages 2 and 3 inject early gradient signals, resolving gradient starvation on deep layers.
-5. **Total Parameter Count:** **18,263,032 parameters** (**41.7% fewer parameters than ScratchUNet**, achieved through bottleneck dimensioning and 1x1 projection layers).
+4. **Auxiliary Classification Head (`cls_head`):** Attached to the 512-channel ASPP bottleneck (`AdaptiveAvgPool2d(1,1) -> Linear(512, 128) -> ReLU -> Dropout(0.3) -> Linear(128, 4)`), enabling multi-task supervision and native Two-Stage Consensus Gating.
+5. **Total Parameter Count:** **18,263,032 parameters** (**41.7% fewer parameters than ScratchUNet**, achieved through bottleneck dimensioning and $1\times 1$ projection layers).
 
 #### 5.2.2 Architectural Diagram
 
@@ -199,33 +201,33 @@ flowchart TD
     end
 
     subgraph EncoderPath["2. Encoder (Contracting Path with scSE)"]
-        E1["Stage 1: ResBlock + scSE\n(B, 64, 128, 800)"]
-        E2["Stage 2: ResBlock + scSE\n(B, 128, 64, 400)"]
-        E3["Stage 3: ResBlock + scSE\n(B, 256, 32, 200)"]
-        E4["Stage 4: ResBlock + scSE\n(B, 512, 16, 100)"]
+        E1["Stage 1: ResBlockWithscSE\n(B, 64, 128, 800)"]
+        E2["Stage 2: ResBlockWithscSE\n(B, 128, 64, 400)"]
+        E3["Stage 3: ResBlockWithscSE\n(B, 256, 32, 200)"]
+        E4["Stage 4: ResBlockWithscSE\n(B, 512, 16, 100)"]
     end
 
-    subgraph Bottleneck["3. Anisotropic Bottleneck"]
-        ASPP["ASPP Module + Strip Convs (1x5, 5x1)\n(B, 512, 8, 50)"]
+    subgraph Bottleneck["3. Multi-Scale Bottleneck"]
+        ASPP["ASPPBottleneck (rates 6, 12, 18 + Global Pool)\n(B, 512, 8, 50)"]
     end
 
     subgraph AttentionGates["4. Additive Attention Filtering"]
-        AG3["Attention Gate 3"]
-        AG2["Attention Gate 2"]
-        AG1["Attention Gate 1"]
+        AG4["AttentionBlock 4"]
+        AG3["AttentionBlock 3"]
+        AG2["AttentionBlock 2"]
+        AG1["AttentionBlock 1"]
     end
 
     subgraph DecoderPath["5. Decoder (Expansive Path)"]
-        D3["Decoder Stage 3: UpConv + ResBlock\n(B, 256, 16, 100)"]
-        D2["Decoder Stage 2: UpConv + ResBlock\n(B, 128, 32, 200)"]
-        D1["Decoder Stage 1: UpConv + ResBlock\n(B, 64, 64, 400)"]
-        D0["Final Decoder Block\n(B, 32, 128, 800)"]
+        D4["Decoder Stage 4: UpConv + ResBlockWithscSE\n(B, 256, 16, 100)"]
+        D3["Decoder Stage 3: UpConv + ResBlockWithscSE\n(B, 128, 32, 200)"]
+        D2["Decoder Stage 2: UpConv + ResBlockWithscSE\n(B, 64, 64, 400)"]
+        D1["Decoder Stage 1: UpConv + ResBlockWithscSE\n(B, 32, 128, 800)"]
     end
 
     subgraph DualHeads["6. Dual Output Heads"]
         SEG_HEAD["Primary Segmentation Head\n(B, 4, 128, 800)"]
         AUX_CLS["Auxiliary Classifier Head\n(B, 4)"]
-        DS_HEAD["Deep Supervision Heads\n(Stages 2 & 3)"]
     end
 
     IMG --> E1
@@ -234,39 +236,42 @@ flowchart TD
     E3 -- MaxPool --> E4
     E4 -- MaxPool --> ASPP
 
-    ASPP --> D3
+    ASPP --> D4
+    D4 --> D3
     D3 --> D2
     D2 --> D1
-    D1 --> D0
+
+    E4 --> AG4
+    D4 -. Gating .-> AG4
+    AG4 --> D4
 
     E3 --> AG3
     D3 -. Gating .-> AG3
-    AG3 --> D2
+    AG3 --> D3
 
     E2 --> AG2
     D2 -. Gating .-> AG2
-    AG2 --> D1
+    AG2 --> D2
 
     E1 --> AG1
     D1 -. Gating .-> AG1
-    AG1 --> D0
+    AG1 --> D1
 
-    D0 --> SEG_HEAD
+    D1 --> SEG_HEAD
     ASPP --> AUX_CLS
-    D2 -.-> DS_HEAD
-    D3 -.-> DS_HEAD
 ```
 
 #### 5.2.3 Salient Points
-By combining spatial and channel attention (`scSE`) with additive attention gates, `ResAttentionUNet` suppresses non-defect background features while selectively boosting subtle edge cracks and crazing lines. The anisotropic ASPP module expands the effective receptive field along the long axis of the sheet, providing context for defects that span hundreds of horizontal or vertical pixels.
+By combining spatial and channel attention (`scSE`) with additive attention gates, `ResAttentionUNet` suppresses non-defect background features while selectively boosting subtle edge cracks and crazing lines. The multi-rate ASPP bottleneck expands the effective receptive field across the $128 \times 800$ sheet without exploding parameter counts.
 
 #### 5.2.4 Training Strategy
 - **Optimizer:** AdamW ($\text{lr} = 3 \times 10^{-4}$, weight decay $= 10^{-4}$).
-- **Scheduler:** Cosine Annealing with Warm Restarts (`T_0 = 10, T_mult = 2`).
+- **Scheduler:** `OneCycleLR` (`max_lr = 3e-4`, `pct_start = 0.10`, `anneal_strategy = 'cos'`, `div_factor = 10.0`, `final_div_factor = 100.0`).
+- **5-Fold Cross-Validation:** Trained across 5 stratified folds for `30` epochs per fold (`CFG.NUM_FOLDS = 5`, `CFG.EPOCHS = 30`), with automatic W&B artifact checkpointing and fold resumption (`CFG.RUN_FOLDS`).
 - **Gradient Clipping:** Maximum gradient norm clipped to 1.0 to eliminate gradient spikes from rare defective samples.
-- **Distributed Multi-GPU Acceleration (2-GPU DDP):** Trained across dual NVIDIA Tesla T4 GPUs ($2 \times 16\text{ GB}$) using process-isolated **DistributedDataParallel (DDP)** via PyTorch's `torchrun` launcher (`--nproc_per_node=2`). Unlike naive `nn.DataParallel` (which suffers from Python multithreading GIL bottlenecks, GPU 0 memory concentration, and POSIX glibc heap memory leaks), DDP executes separate, isolated OS processes with NCCL ring-AllReduce gradient synchronization, sharded data loading via `DistributedSampler`, and distributed all-reduce metric aggregation (`dist.all_reduce`).
-- **Loss Formulation:** Full Multi-Task Composite Loss:
-  $$\mathcal{L}_{\text{total}} = 0.5 \cdot \mathcal{L}_{\text{Focal}} + 1.0 \cdot \mathcal{L}_{\text{SoftDice}} + 0.3 \cdot \mathcal{L}_{\text{BCE\_Cls}} + 0.2 \cdot \mathcal{L}_{\text{DeepSupervision}}$$
+- **Distributed Multi-GPU Acceleration (2-GPU DDP):** Trained across dual NVIDIA Tesla T4 GPUs ($2 \times 16\text{ GB}$) using process-isolated **DistributedDataParallel (DDP)** via `torch.distributed.run` (`--nproc_per_node=2`, `src/train_resattunet.py`) with `NCCL_P2P_DISABLE=1` and `NCCL_IB_DISABLE=1` to prevent PCIe DMA deadlocks, epoch-level `dist.barrier()` synchronization, and distributed all-reduce metric aggregation (`dist.all_reduce`).
+- **Loss Formulation:** Full Multi-Task Composite Loss (`ComboLoss` + auxiliary classification BCE):
+  $$\mathcal{L}_{\text{total}} = 5.0 \cdot \mathcal{L}_{\text{Focal}} + 1.0 \cdot \mathcal{L}_{\text{SoftDice}} + 0.3 \cdot \mathcal{L}_{\text{BCE\_Cls}}$$
 
 ---
 
@@ -316,17 +321,17 @@ Where:
 The complete training and validation trajectories across all three architectures were tracked live using **Weights & Biases** under project [`24F2004781-t32026`](https://wandb.ai/dineshwar-developer-indian-institute-of-technology/24F2004781-t32026) (`dineshwar-developer-indian-institute-of-technology`). The figures below present the loss convergence, official competition score progression, and foreground dice dynamics extracted directly from the W&B run logs:
 
 #### 6.2.1 Multi-Task ComboLoss Convergence
-![W&B Training & Validation Loss Convergence](figures/wandb_loss_convergence.svg)
+![W&B Training & Validation Loss Convergence](figures/wandb_loss_convergence.png)
 
 *Figure 6.1: Weights & Biases multi-task ComboLoss (Focal Loss + Soft Dice) trajectories comparing Model 1 (ScratchUNet, blue), Model 2 (ResAttentionUNet DDP, green), and Model 3 (PretrainedResNet34, red). Solid lines represent training loss; dashed lines represent validation loss.*
 
 #### 6.2.2 Official Competition Score Progression
-![W&B Official Score Progression](figures/wandb_official_score_progression.svg)
+![W&B Official Score Progression](figures/wandb_official_score_progression.png)
 
 *Figure 6.2: Progression of the official competition evaluation metric ($0.70 \cdot \text{Dice} + 0.20 \cdot \text{FPSilence} + 0.10 \cdot \text{EmptyAcc}$) evaluated on the validation holdout across epochs.*
 
 #### 6.2.3 Foreground Dice Overlap Dynamics
-![W&B Foreground Dice Progression](figures/wandb_foreground_dice_progression.svg)
+![W&B Foreground Dice Progression](figures/wandb_foreground_dice_progression.png)
 
 *Figure 6.3: Mean Foreground Dice score over positive defect regions across all four defect classes throughout training.*
 
@@ -335,7 +340,7 @@ The complete training and validation trajectories across all three architectures
    - **`PretrainedResNet34UNet` (Run `b2dt23w8`):** Benefited from ImageNet-1K pretrained visual primitives, achieving rapid initialization in Phase 1 (Epoch 1 Foreground Dice = $0.3781$, Official Score = $0.5127$). When unfreezing the encoder in Phase 2 with differential learning rates, it smoothly improved to a peak official score of **$0.6647$**.
    - **`ScratchUNet` (Run `2q8cuec0`):** Exhibited classic cold-start behavior due to randomly initialized convolutional weights, starting with a lower initial Dice of $0.1653$ (Official Score: $0.3666$) before steadily climbing over 30 epochs to $0.6984$.
 2. **Asymptotic Superiority of ResAttentionUNet:**
-   - **`ResAttentionUNet` (Run `j8lagz9s`):** While trained entirely from scratch, the residual scSE blocks and anisotropic strip convolutions in the ASPP bottleneck provided powerful inductive bias tailored specifically to the $128 \times 800$ rolling sheet aspect ratio. It sustained strong monotonic progress across all 40 epochs:
+   - **`ResAttentionUNet` (Run `j8lagz9s`):** While trained entirely from scratch, the residual scSE blocks and multi-rate ASPP bottleneck (`rates = (6, 12, 18)`) provided powerful multi-scale inductive bias tailored specifically to the $128 \times 800$ rolling sheet aspect ratio. It sustained strong monotonic progress across all 40 epochs in the single-split benchmark (and was subsequently scaled to 5-Fold Stratified CV at 30 epochs/fold):
      - Epoch 01: $\text{Loss} = 1.1899, \quad \text{Dice} = 0.1669, \quad \text{Score} = 0.2859$
      - Epoch 20: $\text{Loss} = 0.8912, \quad \text{Dice} = 0.5214, \quad \text{Score} = 0.6482$
      - Epoch 40: $\text{Loss} = 0.7728, \quad \text{Dice} = 0.6094, \quad \text{Score} = \mathbf{0.7185}$ (FP Silence: $0.9989$)
@@ -361,13 +366,13 @@ The table below summarizes performance across all three architectures, evaluated
 | **False Positive Silence Score**| $0.7240$ | $0.9420$ | **$0.9972$** | $0.9150$ |
 | **Empty Sheet Accuracy** | $0.8520$ | $0.8940$ | **$0.9412$** | $0.8920$ |
 | **Official Validation Score** | $0.5884$ | $0.7078$ | **$0.7191$** | $0.6936$ |
-| **Kaggle Public Leaderboard** | $0.54210$ | $0.62410$ | **$0.65905$** | $0.61840$ |
+| **Kaggle Public Leaderboard** | $0.54210$ | $0.62410$ | **$0.65905$ (1-Fold) / $0.67358$ (5-Fold CV)** | $0.61840$ |
 
 ---
 
 ### 6.4 Post-Processing & Two-Stage Consensus Analysis
 
-The performance jump of `ResAttentionUNet` from $0.62410$ to **$0.65905$** on Kaggle was driven by the post-processing and gating innovations developed in Milestones 4 and 5.
+The progression of `ResAttentionUNet` from $0.62410$ (standalone) to $0.65905$ (single-fold two-stage) and **$0.67358$** (5-Fold CV ensemble) on the Kaggle Public Leaderboard was driven by the post-processing, gating, and ensembling innovations implemented in `notebooks/final_notebook.ipynb`:
 
 #### 6.4.1 Validation Holdout Error & Metric Distributions
 ![Per-Class Metrics Comparison](validation_analysis/per_class_metrics_comparison.png)
@@ -396,7 +401,7 @@ The performance jump of `ResAttentionUNet` from $0.62410$ to **$0.65905$** on Ka
 
 ### 7.1 Key Learnings
 1. **Multi-Objective Metric Alignment:** Optimizing solely for Foreground Dice is disastrous in industrial anomaly detection. Because clean sheets represent nearly half the data, false-alarm suppression (Empty Accuracy and FP Silence) commands 30% of the competition score. Balanced multi-task architectures and soft quadratic gating are essential.
-2. **Architectural Inductive Bias Trumps Raw Scale:** Despite possessing 41.7% fewer parameters than `ScratchUNet`, `ResAttentionUNet` dominated across all defect categories. Attention gates and anisotropic strip convolutions effectively model the physical geometry of elongated tears and scratches.
+2. **Architectural Inductive Bias Trumps Raw Scale:** Despite possessing 41.7% fewer parameters than `ScratchUNet`, `ResAttentionUNet` dominated across all defect categories. Additive attention gates, `scSE` recalibration, and the multi-rate ASPP bottleneck effectively isolate localized pitting, elongated edge tears, and crazing networks from background rolling textures.
 3. **Value and Limitations of Transfer Learning:** ImageNet pre-training provides rapid initial convergence, but off-the-shelf square backbones struggle with extreme aspect ratios ($1:6.25$) unless combined with custom anisotropic pooling modules.
 
 ### 7.2 Challenges Faced & Engineering Solutions
@@ -405,10 +410,9 @@ The performance jump of `ResAttentionUNet` from $0.62410$ to **$0.65905$** on Ka
 - **Kaggle Kernel Memory Exhaustion (Exit Code 137) & Multi-GPU Acceleration:** Standard multi-threading via `torch.nn.DataParallel` was found to leak host RAM catastrophically across POSIX worker threads due to Linux glibc multi-arena heap fragmentation (accumulating up to 28 GB of `VmData` across epochs). Instead of resorting to slow single-GPU execution for our flagship model, we architected a production-grade **2-GPU Distributed Data Parallel (DDP)** pipeline launched via `torchrun` with true process isolation (one independent OS process per GPU). Paired with Linux allocator tuning (`MALLOC_ARENA_MAX=2`, `MALLOC_TRIM_THRESHOLD_=65536`), OpenCV thread pooling suppression (`cv2.setNumThreads(0)`), and epoch-wise `malloc_trim(0)`, this eliminated GIL contention and host RAM leaks ($<4\text{ GB}$ peak memory), enabling full 40-epoch high-throughput training across both NVIDIA Tesla T4 GPUs without memory crashes.
 
 ### 7.3 Actionable Areas for Future Improvement
-1. Need to experiment advanced Spatial and Channel Attention Techniques.
-2. Planning to implement the cross validation technique.
-3. Need to try using different loss functions already tried Lovas Loss function but performance of the
-model is degraded need to know how to use it properly.
+1. **Anisotropic / Strip-Attention Backbones:** Explore multi-scale strip-convolution architectures (e.g., MSCAN / SegNeXt-style encoders) or transformer-hybrid decoders tailored to extreme $1:6.25$ sheet aspect ratios.
+2. **Per-Class Threshold & Post-Processing Optimization:** Tune `CLASS_THRESHOLDS`, `CLS_GATES`, and `MIN_AREAS` directly on out-of-fold (OOF) validation predictions across all 5 folds.
+3. **Boundary-Aware Loss Functions:** Experiment with Lovasz-Hinge / Lovasz-Softmax loss fine-tuning in late epochs (with careful learning rate decay to avoid probability collapse).
 
 
 ---
