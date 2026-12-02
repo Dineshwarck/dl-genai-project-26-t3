@@ -1,12 +1,16 @@
 import os
 import sys
+import shutil
 import time
+import datetime
 import gc
 import ctypes
+import argparse
 import numpy as np
 import pandas as pd
 import cv2
 import albumentations as A
+from sklearn.model_selection import StratifiedKFold
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -27,6 +31,11 @@ try:
 except Exception:
     pass
 
+# Prevent NCCL P2P deadlocks on Kaggle/cloud PCIe multi-GPU setups (virtualized KVM/GCP)
+os.environ["NCCL_P2P_DISABLE"] = "1"
+os.environ["NCCL_IB_DISABLE"] = "1"
+os.environ["NCCL_DEBUG"] = "WARN"
+
 cv2.setNumThreads(0)
 cv2.ocl.setUseOpenCL(False)
 
@@ -42,7 +51,8 @@ class CFG:
     IN_CHANNELS = 3
     NUM_CLASSES = 4
     BATCH_SIZE = 16  # Per GPU batch size
-    EPOCHS = 40
+    EPOCHS = 30
+    NUM_FOLDS = 5
     LR = 3e-4
     WEIGHT_DECAY = 1e-4
     VAL_SIZE = 0.20
@@ -55,30 +65,39 @@ class CFG:
     WANDB_PROJECT = '24F2004781-t32026'
     WANDB_ENTITY = 'dineshwar-developer-indian-institute-of-technology'
     RESUME_IF_CHECKPOINT_EXISTS = True
+    FORCE_RETRAIN = False
 
 
 def resolve_paths():
-    csv_candidates = [
-        '/kaggle/input/competitions/industrial-surface-defect-detection/public/train.csv',
-        '/kaggle/input/industrial-surface-defect-detection/public/train.csv',
-        '/kaggle/input/industrial-surface-defect-detection/train.csv',
-        'data/train.csv'
-    ]
-    for cand in csv_candidates:
-        if os.path.exists(cand):
-            CFG.DATA_CSV = cand
-            break
+    """Directly locate competition dataset in /kaggle/input without candidate guessing."""
+    import glob
 
-    img_candidates = [
-        '/kaggle/input/competitions/industrial-surface-defect-detection/public/train',
-        '/kaggle/input/industrial-surface-defect-detection/public/train',
-        '/kaggle/input/industrial-surface-defect-detection/train',
-        'data/train'
-    ]
-    for cand in img_candidates:
-        if os.path.exists(cand):
-            CFG.IMAGE_DIR = cand
-            break
+    # 1. Search directly inside /kaggle/input
+    kaggle_csvs = glob.glob('/kaggle/input/**/public/train.csv', recursive=True) or \
+                  glob.glob('/kaggle/input/**/train.csv', recursive=True)
+
+    if kaggle_csvs:
+        base_dir = os.path.dirname(kaggle_csvs[0])
+        CFG.DATA_CSV = os.path.join(base_dir, 'train.csv')
+        CFG.IMAGE_DIR = os.path.join(base_dir, 'train')
+        CFG.SAMPLE_SUB_CSV = os.path.join(base_dir, 'sample_submission.csv')
+        CFG.TEST_IMAGE_DIR = os.path.join(base_dir, 'test')
+        print(f"[Kaggle Input] Located competition data directly at: {base_dir}")
+    elif os.path.exists('data/train.csv'):
+        CFG.DATA_CSV = 'data/train.csv'
+        CFG.IMAGE_DIR = 'data/train'
+        CFG.SAMPLE_SUB_CSV = 'data/sample_submission.csv'
+        CFG.TEST_IMAGE_DIR = 'data/test'
+        print(f"[Local Session] Using local workspace paths: {CFG.DATA_CSV}")
+    else:
+        local_csvs = glob.glob('**/train.csv', recursive=True)
+        if local_csvs:
+            base_dir = os.path.dirname(local_csvs[0])
+            CFG.DATA_CSV = os.path.join(base_dir, 'train.csv')
+            CFG.IMAGE_DIR = os.path.join(base_dir, 'train')
+            CFG.SAMPLE_SUB_CSV = os.path.join(base_dir, 'sample_submission.csv')
+            CFG.TEST_IMAGE_DIR = os.path.join(base_dir, 'test')
+            print(f"[Fallback Search] Located data at: {base_dir}")
 
 
 def rle_to_mask(rle_string, height=128, width=800):
@@ -153,6 +172,28 @@ def get_stratified_split(df, val_size=0.20, random_state=42):
     train_df = pivoted.iloc[train_idx].drop(columns=['signature']).reset_index(drop=True)
     val_df = pivoted.iloc[val_idx].drop(columns=['signature']).reset_index(drop=True)
     return train_df, val_df
+
+
+def get_stratified_folds(df, n_splits=5, random_state=42):
+    if 'defect_type' in df.columns:
+        pivoted = df.pivot(index='image_id', columns='defect_type', values='mask_rle').reset_index()
+    else:
+        pivoted = df.copy()
+
+    def get_signature(row):
+        return tuple(int(pd.notna(row[c]) and str(row[c]).strip() != '') for c in CFG.DEFECT_CLASSES)
+
+    pivoted['signature'] = pivoted.apply(get_signature, axis=1)
+    strat_key = pivoted['signature'].apply(lambda sig: 'empty' if sum(sig) == 0 else f"comb_{''.join(map(str, sig))}")
+    counts = strat_key.value_counts()
+    rare_classes = counts[counts < n_splits].index
+    strat_key_binned = strat_key.apply(lambda k: 'rare_defect' if k in rare_classes else k)
+
+    pivoted['fold'] = -1
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    for f_idx, (_, val_idx) in enumerate(skf.split(pivoted, strat_key_binned)):
+        pivoted.loc[val_idx, 'fold'] = f_idx
+    return pivoted.drop(columns=['signature']).reset_index(drop=True)
 
 
 def get_defect_aware_weights(df, clean_weight=0.2, a_weight=4.0, b_weight=12.0, c_weight=1.2, d_weight=1.5):
@@ -376,6 +417,14 @@ class ComboLoss(nn.Module):
 
 
 def train_ddp():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--fold', type=int, default=0)
+    parser.add_argument('--n_folds', type=int, default=CFG.NUM_FOLDS)
+    parser.add_argument('--epochs', type=int, default=CFG.EPOCHS)
+    args, _ = parser.parse_known_args()
+    CFG.EPOCHS = args.epochs
+    CFG.NUM_FOLDS = args.n_folds
+
     # 1. Distributed Setup
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
         rank = int(os.environ["RANK"])
@@ -392,13 +441,31 @@ def train_ddp():
     if is_distributed:
         torch.cuda.set_device(local_rank)
         backend = "nccl" if dist.is_nccl_available() else "gloo"
-        dist.init_process_group(backend=backend, init_method="env://", rank=rank, world_size=world_size)
+        init_kwargs = {
+            "backend": backend,
+            "init_method": "env://",
+            "rank": rank,
+            "world_size": world_size,
+            "timeout": datetime.timedelta(minutes=30),
+        }
+        try:
+            if backend == "nccl" and torch.cuda.is_available():
+                init_kwargs["device_id"] = torch.device(f"cuda:{local_rank}")
+            dist.init_process_group(**init_kwargs)
+        except TypeError:
+            init_kwargs.pop("device_id", None)
+            dist.init_process_group(**init_kwargs)
+
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        local_rank = int(os.environ.get("LOCAL_RANK", rank))
+        device = torch.device(f"cuda:{local_rank}")
 
     resolve_paths()
 
     if rank == 0:
         print("=" * 70)
-        print(f"  STARTING 2-GPU DISTRIBUTEDDATAPARALLEL (DDP) TRAINING (40 EPOCHS)")
+        print(f"  STARTING 2-GPU DDP TRAINING — FOLD {args.fold + 1}/{args.n_folds} ({CFG.EPOCHS} EPOCHS)")
         print(f"  World Size: {world_size} GPUs | Master Rank: {rank} | Per-GPU Batch: {CFG.BATCH_SIZE}")
         print(f"  Effective Global Batch Size: {CFG.BATCH_SIZE * world_size}")
         print("=" * 70)
@@ -413,7 +480,9 @@ def train_ddp():
     val_tf = A.Compose([A.Resize(height=CFG.IMG_HEIGHT, width=CFG.IMG_WIDTH)])
 
     df = pd.read_csv(CFG.DATA_CSV)
-    train_df, val_df = get_stratified_split(df, val_size=CFG.VAL_SIZE, random_state=CFG.SEED)
+    folds_df = get_stratified_folds(df, n_splits=args.n_folds, random_state=CFG.SEED)
+    train_df = folds_df[folds_df['fold'] != args.fold].drop(columns=['fold']).reset_index(drop=True)
+    val_df = folds_df[folds_df['fold'] == args.fold].drop(columns=['fold']).reset_index(drop=True)
 
     train_dataset = SurfaceDefectDataset(train_df, image_dir=CFG.IMAGE_DIR, transforms=train_tf)
     val_dataset = SurfaceDefectDataset(val_df, image_dir=CFG.IMAGE_DIR, transforms=val_tf)
@@ -449,12 +518,32 @@ def train_ddp():
     start_epoch = 1
 
     # Resume support
-    ckpt_path = 'models/best_resattunet.pth'
-    if CFG.RESUME_IF_CHECKPOINT_EXISTS and os.path.exists(ckpt_path):
+    ckpt_path = f'models/best_resattunet_fold{args.fold}.pth'
+    if rank == 0 and not (os.path.exists(ckpt_path) and os.path.getsize(ckpt_path) > 1000) and wandb is not None:
+        try:
+            api = wandb.Api()
+            art = api.artifact(f"{CFG.WANDB_ENTITY}/{CFG.WANDB_PROJECT}/resattunet-fold{args.fold}-best:latest", type='model')
+            dl_dir = art.download(root='models')
+            dl_file = os.path.join(dl_dir, f'best_resattunet_fold{args.fold}.pth')
+            if os.path.exists(dl_file) and dl_file != ckpt_path:
+                shutil.copyfile(dl_file, ckpt_path)
+            print(f"  >> [W&B] Downloaded existing Fold {args.fold} checkpoint from W&B artifact.")
+        except Exception:
+            pass
+
+    if is_distributed:
+        dist.barrier()
+
+    if getattr(CFG, 'FORCE_RETRAIN', False):
+        start_epoch = 1
+        best_score = -1.0
+        if rank == 0:
+            print(f"  >> [Rank 0] CFG.FORCE_RETRAIN is True: Training fresh ResAttentionUNet for all {CFG.EPOCHS} epochs from scratch.")
+    elif CFG.RESUME_IF_CHECKPOINT_EXISTS and os.path.exists(ckpt_path) and os.path.getsize(ckpt_path) > 1000:
         if rank == 0:
             print(f"  >> [Rank 0] Resuming weights from existing checkpoint: {ckpt_path}")
         try:
-            ckpt = torch.load(ckpt_path, map_location=device)
+            ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
             state_dict = ckpt['state_dict'] if (isinstance(ckpt, dict) and 'state_dict' in ckpt) else ckpt
             state_dict = {k.replace('module.', ''): v for k, v in state_dict.items()}
             target_model = model.module if hasattr(model, 'module') else model
@@ -464,11 +553,34 @@ def train_ddp():
                     start_epoch = int(ckpt['epoch']) + 1
                 if 'official_score' in ckpt:
                     best_score = float(ckpt['official_score'])
+                if 'history' in ckpt and isinstance(ckpt['history'], dict):
+                    for k in history:
+                        if k in ckpt['history']:
+                            history[k] = list(ckpt['history'][k])
             if rank == 0:
                 print(f"  >> Resumed weights successfully! Starting from Epoch {start_epoch:02d} (Best Score: {best_score:.4f})")
+
+            # Fast-forward OneCycleLR scheduler
+            if start_epoch > 1 and start_epoch <= CFG.EPOCHS:
+                steps_to_skip = (start_epoch - 1) * batches_per_epoch
+                for _ in range(steps_to_skip):
+                    try:
+                        scheduler.step()
+                    except Exception:
+                        break
+                if rank == 0:
+                    print(f"  >> Fast-forwarded OneCycleLR by {steps_to_skip} steps (Current LR: {optimizer.param_groups[0]['lr']:.2e})")
         except Exception as e:
             if rank == 0:
                 print(f"  >> Notice: Could not resume from checkpoint ({e}). Starting fresh.")
+
+    # Early exit if fold is already completed
+    if start_epoch > CFG.EPOCHS:
+        if rank == 0:
+            print(f"  >> [Rank 0] Fold {args.fold} has already completed all {CFG.EPOCHS} epochs (Best Score: {best_score:.4f}). Skipping.")
+        if is_distributed:
+            dist.destroy_process_group()
+        return
 
     # Only Rank 0 initializes W&B
     run = None
@@ -477,8 +589,10 @@ def train_ddp():
             run = wandb.init(
                 project=CFG.WANDB_PROJECT,
                 entity=CFG.WANDB_ENTITY,
-                name=f"surfaceguard-resattunet-ddp-{int(time.time())}",
+                name=f"surfaceguard-resattunet-fold{args.fold}-{int(time.time())}",
                 config={
+                    'fold': args.fold,
+                    'n_folds': args.n_folds,
                     'epochs': CFG.EPOCHS,
                     'batch_size_per_gpu': CFG.BATCH_SIZE,
                     'world_size': world_size,
@@ -511,7 +625,7 @@ def train_ddp():
         train_sampler = torch.utils.data.SubsetRandomSampler(sampled_indices)
         train_loader = DataLoader(train_dataset, batch_size=CFG.BATCH_SIZE, sampler=train_sampler, num_workers=0, pin_memory=False)
 
-        train_pbar = tqdm(train_loader, desc=f"Epoch {epoch:02d}/{CFG.EPOCHS:02d} [Rank {rank} Train]", disable=(rank != 0))
+        train_pbar = tqdm(train_loader, desc=f"Epoch {epoch:02d}/{CFG.EPOCHS:02d} [Rank {rank} Train]", disable=(rank != 0), mininterval=15.0)
         for batch_idx, (images, masks) in enumerate(train_pbar):
             images, masks = images.to(device), masks.to(device)
             optimizer.zero_grad()
@@ -627,7 +741,7 @@ def train_ddp():
 
             print(f"Epoch {epoch:02d}/{CFG.EPOCHS:02d} | Time: {epoch_duration:.1f}s (Elapsed: {elapsed_min:.1f}m | ETA: {eta_min:.1f}m) | "
                   f"Train: {avg_train_loss:.4f} | Val: {avg_val_loss:.4f} | "
-                  f"Dice: {fg_dice:.4f} | FP: {fp_score:.4f} | Score: {official:.4f}")
+                  f"Dice: {fg_dice:.4f} | FP: {fp_score:.4f} | Score: {official:.4f}", flush=True)
 
             if run is not None:
                 run.log({
@@ -656,24 +770,31 @@ def train_ddp():
                         'official_score': official,
                     }
                 }
-                torch.save(save_payload, 'models/best_resattunet.pth')
+                torch.save(save_payload, ckpt_path)
                 del raw_dict, save_payload
-                print(f"  >> [Rank 0] Saved new best model! Score: {best_score:.4f}")
+                print(f"  >> [Rank 0] Saved new best Fold {args.fold} model! Score: {best_score:.4f}", flush=True)
 
                 # Immediate in-loop W&B artifact upload
                 if run is not None:
                     try:
                         artifact = wandb.Artifact(
-                            name='resattunet-best',
+                            name=f'resattunet-fold{args.fold}-best',
                             type='model',
-                            description=f'Best ResAttentionUNet checkpoint at Epoch {epoch:02d} (Score: {best_score:.4f})',
-                            metadata={'official_score': float(best_score), 'epoch': epoch, 'epochs': CFG.EPOCHS}
+                            description=f'Best ResAttentionUNet Fold {args.fold} checkpoint at Epoch {epoch:02d} (Score: {best_score:.4f})',
+                            metadata={'fold': args.fold, 'n_folds': args.n_folds, 'official_score': float(best_score), 'epoch': epoch, 'epochs': CFG.EPOCHS}
                         )
-                        artifact.add_file('models/best_resattunet.pth')
+                        artifact.add_file(ckpt_path)
                         run.log_artifact(artifact)
-                        print(f"  >> [Rank 0 Artifact] Uploaded 'resattunet-best' to W&B (Epoch {epoch:02d}, Score: {best_score:.4f})")
+                        print(f"  >> [Rank 0 Artifact] Uploaded 'resattunet-fold{args.fold}-best' to W&B (Epoch {epoch:02d}, Score: {best_score:.4f})")
                     except Exception as e:
                         print(f"  >> [Rank 0 Artifact] Upload notice: {e}")
+
+        # Distributed barrier to synchronize all ranks before next epoch
+        if is_distributed:
+            dist.barrier()
+
+        if is_distributed:
+            dist.barrier()
 
         del train_pbar, train_loader, train_sampler
         gc.collect()
@@ -684,17 +805,20 @@ def train_ddp():
         except Exception:
             pass
 
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
     if is_distributed:
-        dist.barrier()
         dist.destroy_process_group()
 
     if rank == 0:
         if run is not None:
             try:
                 run.finish()
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[Rank 0] W&B finish warning: {e}")
         print(f"\n[Rank 0] Training complete. Best official score: {best_score:.4f}")
+        sys.stdout.flush()
 
 
 if __name__ == '__main__':
