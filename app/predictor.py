@@ -1,4 +1,3 @@
-from matplotlib.layout_engine import ConstrainedLayoutEngine
 import base64
 import os
 import time
