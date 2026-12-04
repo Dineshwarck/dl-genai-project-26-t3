@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+python-multipart
+pydantic
+onnx
+onnxruntime
+numpy
+opencv-python-headless
+pillow
+wandb
+streamlit
+requests
