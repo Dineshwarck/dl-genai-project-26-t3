@@ -1,9 +1,12 @@
 # SurfaceGuard AI: Industrial Steel Surface Defect Detection
 
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-EE4C2C.svg?style=flat&logo=pytorch)](https://pytorch.org)
-[![Python](https://img.shields.io/badge/Python-3.10+-3776AB.svg?style=flat&logo=python)](https://www.python.org)
+[![ONNX Runtime](https://img.shields.io/badge/ONNX_Runtime-CPU_Serving-005CED.svg?style=flat&logo=onnx)](https://onnxruntime.ai)
+[![FastAPI](https://img.shields.io/badge/FastAPI-009688.svg?style=flat&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
+[![Live Demo](https://img.shields.io/badge/HuggingFace_Space-Live_Demo-FFD21E.svg?style=flat&logo=huggingface)](https://huggingface.co/spaces/ckdineshwar/surfaceguard-ai)
+[![Python](https://img.shields.io/badge/Python-3.11+-3776AB.svg?style=flat&logo=python)](https://www.python.org)
 [![W&B](https://img.shields.io/badge/Weights_&_Biases-24F2004781--t32026-FFBE00.svg?style=flat&logo=weightsandbiases)](https://wandb.ai/dineshwar-developer-indian-institute-of-technology/24F2004781-t32026)
-[![Kaggle Score](https://img.shields.io/badge/Kaggle_Public_Score-0.65905-20BEFF.svg?style=flat&logo=kaggle)](https://www.kaggle.com)
+[![Kaggle Score](https://img.shields.io/badge/Kaggle_Public_Score-0.67358-20BEFF.svg?style=flat&logo=kaggle)](https://www.kaggle.com)
 
 **SurfaceGuard AI** is an industrial-grade computer vision pipeline developed for automated, pixel-level surface defect detection on manufactured steel sheets. Operating at a native rectangular canvas of $128 \times 800$ (Aspect Ratio $1:6.25$), the system identifies and segments four distinct defect categories (**Defect A: Pitting**, **Defect B: Longitudinal Tears**, **Defect C: Parallel Crazing Scratches**, and **Defect D: Patch Inclusions**) under severe class imbalance and extreme penalties for false alarms.
 
@@ -14,10 +17,32 @@
 ```text
 SurfaceGuard_AI/
 │
+├── .dockerignore                       # Excludes local data, venv, and weights from Docker build context
 ├── .env                                # Local secrets & environment configuration (WANDB_API_KEY) [git-ignored]
-├── .gitignore                          # Git ignore specification for data, checkpoints, and credentials
+├── .github/workflows/ci.yml            # GitHub Actions CI pipeline running pytest on clean Linux runners
+├── .gitignore                          # Git ignore specification for data, checkpoints, ONNX, and credentials
+├── Dockerfile                          # Multi-process production container (FastAPI + Streamlit on port 7860)
+├── pytest.ini                          # Pytest configuration scoping test discovery to tests/
 ├── README.md                           # Master project documentation, architecture overview, and reproduction guide
-├── requirements.txt                    # Python runtime package dependencies
+├── requirements.txt                    # Full training & experimentation dependencies
+├── requirements-prod.txt               # Lightweight serving dependencies (ONNX Runtime, FastAPI, OpenCV-headless, UI)
+├── requirements-dev.txt                # Testing dependencies (pytest, httpx)
+├── start.sh                            # Container entrypoint script fetching ONNX models and starting API + UI
+│
+├── app/                                # Production FastAPI inference microservice (zero PyTorch dependency)
+│   ├── __init__.py
+│   ├── config.py                       # Calibrated thresholds, gating parameters, and class metadata
+│   ├── main.py                         # FastAPI app with lifespan warmup, /health, /predict, and /metrics
+│   ├── predictor.py                    # ONNX Runtime 5-fold ensemble, 4-way TTA, Soft Quadratic Gating, RLE
+│   └── schemas.py                      # Strict Pydantic request/response contracts
+│
+├── ui/                                 # Operator & demo web interfaces
+│   ├── app.py                          # Streamlit inspection dashboard calling FastAPI /predict
+│   └── gradio_app.py                   # Gradio inspection UI deployed on Hugging Face Spaces
+│
+├── tests/                              # Automated unit & API integration tests
+│   ├── __init__.py
+│   └── test_api.py                     # RLE, morphological filtering, FastAPI validation, and live ONNX tests
 │
 ├── data/                               # Dataset directory (Kaggle Competition data) [git-ignored]
 │   ├── train.csv                       # Ground-truth annotations (image_id, defect_type, mask_rle)
@@ -63,8 +88,10 @@ SurfaceGuard_AI/
 │       ├── gallery_critical_false_positives.png  # False alarm cases on clean steel surfaces
 │       └── gallery_critical_false_negatives.png  # Faint, missed defect instances
 │
-├── scripts/                            # Automation, tooling, and reporting utilities
-│   └── export_wandb_figures.py         # Direct W&B GraphQL exporter for metric logs & vector figures
+├── scripts/                            # Automation, export, and reporting utilities
+│   ├── export_wandb_figures.py         # Direct W&B GraphQL exporter for metric logs & vector figures
+│   ├── fetch_and_export_onnx.py        # Downloads W&B .pth checkpoints, exports to ONNX, and verifies parity
+│   └── fetch_onnx_only.py              # Lightweight startup fetcher pulling surfaceguard-onnx:latest from W&B
 │
 └── src/                                # Modular production Python source code
     ├── dataset.py                      # DefectDataset, DefectAwareSampler (12x rare defect oversampling)
@@ -84,12 +111,12 @@ SurfaceGuard_AI/
 
 ## 2. Model Zoo & Comparative Performance
 
-We developed and benchmarked three distinct model architectures alongside a Stage 1 gating classifier:
+Three distinct segmentation architectures were developed and benchmarked alongside a Stage 1 gating classifier:
 
 | Architecture | Paradigm | Parameter Count | Disk Size | Best Val Score | Kaggle Public Score | Key Architectural Innovations |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **Model 1: ScratchUNet** | From Scratch | $31.35\text{ M}$ | $119.6\text{ MB}$ | $0.5884$ | $0.54210$ | 4-Stage classical encoder-decoder, DoubleConv blocks, skip connections |
-| **Model 2: ResAttentionUNet** | From Scratch (SOTA) | **$18.26\text{ M}$** | **$69.7\text{ MB}$** | **$0.7185$** | **$0.65905$** | Residual scSE attention, Anisotropic ASPP bottleneck, Additive Attention Gates |
+| **Model 2: ResAttentionUNet** | From Scratch (SOTA) | **$18.26\text{ M}$** | **$69.7\text{ MB}$** | **$0.7191$** | **$0.65905$ (1-Fold) / $0.67358$ (5-Fold CV)** | Residual scSE attention, ASPP bottleneck (rates 6, 12, 18), Additive Attention Gates |
 | **Model 3: PretrainedResNet34** | Transfer Learning | $24.43\text{ M}$ | $93.2\text{ MB}$ | $0.6936$ | $0.61840$ | ImageNet ResNet-34 backbone, 2-phase progressive fine-tuning ($\eta_{\text{enc}} = 10^{-5}$) |
 | **Stage 1: SurfaceClassifier** | Anomaly Gating | $11.19\text{ M}$ | $42.7\text{ MB}$ | $0.6817$ | — | 5-stage residual backbone with scSE pooling; consensus gating suppressor |
 
@@ -118,7 +145,44 @@ $$\text{Official Score} = 0.70 \times \text{ForegroundDice} + 0.20 \times \text{
 
 ---
 
-## 5. Quickstart & Reproduction Guide
+## 5. Production Deployment & MLOps Pipeline
+
+The 5-Fold `ResAttentionUNet` ensemble and Stage 1 `SurfaceDefectClassifier` are deployed as a lightweight, PyTorch-free production service using **ONNX Runtime** and **FastAPI**:
+
+- **Live Demo (Hugging Face Spaces):** [ckdineshwar/surfaceguard-ai](https://huggingface.co/spaces/ckdineshwar/surfaceguard-ai)
+- **Model Registry & ONNX Export:** Trained `.pth` checkpoints are fetched from Weights & Biases, exported to ONNX (`models/onnx/`), numerically verified (`rtol=1e-3, atol=1e-3`), and versioned in W&B as `surfaceguard-onnx:latest`.
+- **Inference Modes:**
+  - `fast` (Default): Runs Fold 0 without TTA for low-latency CPU inspection.
+  - `audit`: Runs the full 5-Fold `ResAttentionUNet` ensemble with optional 4-Way TTA + Stage 1 Classifier Consensus.
+- **API Endpoints (`app/main.py`):**
+  - `GET /health` — Verifies all 5 fold ONNX sessions and classifier session are loaded.
+  - `POST /predict` — Accepts an uploaded image (`mode`, `use_tta`, `return_overlay`) and returns `PASS`/`REJECT` decision, per-class probabilities, bounding boxes, pixel areas, RLE masks, and base64 overlay PNG.
+  - `GET /metrics` — Live request count, defect detection rate, and average inference latency.
+  - `GET /docs` — Interactive Swagger/OpenAPI documentation.
+- **Automated CI:** `.github/workflows/ci.yml` runs `pytest -v` on clean Linux runners using `requirements-prod.txt` and `requirements-dev.txt`.
+
+### Running Production Services Locally
+```bash
+# 1. Install serving & test dependencies
+pip install -r requirements-prod.txt
+pip install -r requirements-dev.txt
+
+# 2. Fetch W&B checkpoints and export/verify ONNX models
+python scripts/fetch_and_export_onnx.py
+
+# 3. Run automated test suite
+pytest -v
+
+# 4. Start FastAPI inference server (port 8000)
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+# 5. Start Streamlit UI (port 7860, in a second terminal)
+streamlit run ui/app.py --server.port 7860
+```
+
+---
+
+## 6. Quickstart & Training Reproduction Guide
 
 ### Environment Setup
 ```bash
@@ -148,6 +212,6 @@ Run [`notebooks/final_notebook.ipynb`](notebooks/final_notebook.ipynb) on Kaggle
 
 ---
 
-## 6. References & Disclosures
+## 7. References & Disclosures
 
 Detailed academic paper citations, video lectures from [@tilestats](https://www.youtube.com/@tilestats), and Generative AI developer tooling disclosures (ChatGPT, Antigravity) are comprehensively documented in Section 8 of the [Final Project Report](reports/SurfaceGuard_AI_Final_Project_Report.md).
