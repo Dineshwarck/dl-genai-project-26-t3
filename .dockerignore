@@ -1,0 +1,11 @@
+venv/
+.git/
+data/
+models/
+notebooks/
+reports/
+scratch/
+wandb/
+__pycache__/
+*.pyc
+.env

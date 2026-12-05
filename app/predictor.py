@@ -1,0 +1,218 @@
+import base64
+import os
+import time
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+
+from app.config import(
+    CLASS_THRESHOLDS,
+    CLS_GATES,
+    DEFECT_CLASSES,
+    DEFECT_COLORS_BGR,
+    DEFECT_LABELS,
+    IMG_HEIGHT,
+    IMG_WIDTH,
+    MAX_AREAS,
+    MIN_AREAS,
+    NUM_FOLDS,
+    ONNX_DIR,
+)
+
+#  Prevent OpenCV multi-thread heap fragmentation in long-running servers
+cv2.setNumThreads(0)
+cv2.ocl.setUseOpenCL(False)
+
+def sigmoid(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -50.0, 50.0)))
+
+def mask_to_rle(mask: np.ndarray) -> str:
+    """Encode a 2D binary mask (128, 800) into 1-based Fortran-order RLE."""
+    pixels = mask.T.flatten()
+    pixels = np.concatenate([[0], pixels, [0]])
+    runs = np.where(pixels[1:] != pixels[:-1])[0] + 1
+    runs[1::2] -= runs[::2]
+    return " ".join(str(x) for x in runs)
+
+
+def post_process_mask(mask_bin: np.ndarray) -> np.ndarray:
+    """Apply morphological closing and connected-component area filtering"""
+    cleaned = np.zeros_like(mask_bin, dtype=np.uint8)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+
+    for c in range(4):
+        ch_mask = mask_bin[c].astype(np.uint8)
+        if ch_mask.sum() == 0:
+            continue
+
+        ch_mask = cv2.morphologyEx(ch_mask, cv2.MORPH_CLOSE, kernel)
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(ch_mask, connectivity=8)
+
+        min_area = MIN_AREAS[c]
+        max_area = MAX_AREAS[c]
+        for label_id in range(1, num_labels):
+            area = int(stats[label_id, cv2.CC_STAT_AREA])
+            if min_area <= area <= max_area:
+                cleaned[c][labels == label_id] = 1
+
+    return cleaned
+
+class SurfaceGuardPredictor:
+    """Production ONNX inference engine for 5-fold ResAttnetionUNet + Stage 1 Classifier."""
+
+    def __init__(self, onnx_dir: str = ONNX_DIR):
+        self.onnx_dir = onnx_dir
+        self.fold_sessions: List[ort.InferenceSession] = []
+        self.classifier_session: Optional[ort.InferenceSession] = None
+
+        # Monitoring counters
+        self.total_requests = 0
+        self.total_defective = 0
+        self.total_inference_ms = 0.0
+
+    def load_models(self) -> None:
+        sess_opts = ort.SessionOptions()
+        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+        self.fold_sessions = []
+        for fold in range(NUM_FOLDS):
+            path = os.path.join(self.onnx_dir, f"resattunet_fold{fold}.onnx")
+            if os.path.exists(path):
+                self.fold_sessions.append(
+                    ort.InferenceSession(path, sess_options=sess_opts, providers=["CPUExecutionProvider"])
+                )
+
+        if not self.fold_sessions:
+            raise FileNotFoundError(f"No ResAttentionUNet ONNX models found in {self.onnx_dir}")
+        clf_path = os.path.join(self.onnx_dir, "classifier.onnx")
+        if os.path.exists(clf_path):
+            self.classifier_session = ort.InferenceSession(
+                clf_path, sess_options=sess_opts, providers=["CPUExecutionProvider"]
+            ) 
+        # Warmup pass so the first live HTTP request has zero cold-start lag
+        dummy = np.zeros((1, 3, IMG_HEIGHT, IMG_WIDTH),dtype=np.float32)
+        self.fold_sessions[0].run(None, {"image": dummy})
+        if self.classifier_session is not None:
+            self.classifier_session.run(None, {"image": dummy})
+
+    def preprocess(self, image_bytes: bytes) -> Tuple[np.ndarray, np.ndarray]:
+        arr = np.frombuffer(image_bytes,dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise ValueError("Invalid image file: could not decode image bytes.")
+
+        bgr_resized = cv2.resize(bgr, (IMG_WIDTH, IMG_HEIGHT), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(bgr_resized, cv2.COLOR_BGR2RGB)
+        tensor = (rgb.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...] #(1, 3, 128, 800)
+        return tensor, bgr_resized
+
+    def _run_tta_passes(self, session: ort.InferenceSession, x: np.ndarray, use_tta: bool) -> Tuple[np.ndarray, np.ndarray]:
+        if not use_tta:
+            mask_logits, cls_logits = session.run(None, {"image" : x})
+            return sigmoid(mask_logits[0]), sigmoid(cls_logits[0])
+
+        # 4-way TTA: Original, H-Flip, V-Flip, HV-Flip
+        x_h = x[:, :, :, ::-1].copy()
+        x_v = x[:, :, ::-1, :].copy()
+        x_hv = x[:, :, ::-1, ::-1].copy()
+
+        m1, c1 = session.run(None, {"image":x})
+        m2, c2 = session.run(None, {"image": x_h})
+        m3, c3 = session.run(None, {"image": x_v})
+        m4, c4 = session.run(None, {"image": x_hv})
+
+        p_mask = 0.25 * (
+            sigmoid(m1[0])
+            + sigmoid(m2[0])[:, :, ::-1]
+            + sigmoid(m3[0])[:, ::-1, :]
+            + sigmoid(m4[0])[:, ::-1, ::-1]
+        )
+        p_cls = 0.25 * (sigmoid(c1[0]) + sigmoid(c2[0]) + sigmoid(c3[0]) + sigmoid(c4[0]))
+        return p_mask, p_cls
+
+    def _build_overlay(self, bgr_img: np.ndarray, cleaned_mask: np.ndarray) -> str:
+        overlay = bgr_img.copy()
+        for c in range(4):
+            ch = cleaned_mask[c] > 0
+            if ch.any():
+                color = np.array(DEFECT_COLORS_BGR[c], dtype=np.uint8)
+                overlay[ch] = (0.55 * overlay[ch] + 0.45 * color).astype(np.uint8)
+
+        ok, buf = cv2.imencode(".png", overlay)
+        if not ok:
+            return ""
+        return base64.b64encode(buf.tobytes()).decode("utf-8")
+
+    def predict(self, image_bytes: bytes, mode: str = "fast", use_tta:bool = False, return_overlay: bool = True) -> dict:
+        t0 = time.perf_counter()
+        x, bgr_img = self.preprocess(image_bytes)
+
+        # Fast mode uses Fold 0 (~0.4-0.8s CPU); Audit mode ensembles all loaded folds
+        active_sessions = self.fold_sessions[:1] if mode == "fast" else self.fold_sessions
+
+        mask_prob_sum = np.zeros((4, IMG_HEIGHT, IMG_WIDTH), dtype=np.float32)
+        seg_cls_sum = np.zeros((4,), dtype=np.float32)
+
+        for sess in active_sessions:
+            p_mask, p_cls = self._run_tta_passes(sess, x, use_tta=use_tta)
+            mask_prob_sum +=p_mask
+            seg_cls_sum += p_cls
+
+        mean_mask_probs = mask_prob_sum / len(active_sessions)
+        mean_seg_cls = seg_cls_sum / len(active_sessions)
+
+        # Two-Stage Classifier Consensus
+        if self.classifier_session is not None:
+            (clf_logits,) = self.classifier_session.run(None, {"image": x})
+            clf_probs = sigmoid(clf_logits[0])
+            consensus_cls = 0.5 * clf_probs + 0.5 * mean_seg_cls
+        else:
+            consensus_cls = mean_seg_cls
+
+        # Soft Quadratic Gating
+        gates = np.array([CLS_GATES[c] for c in range(4)], dtype=np.float32)
+        ratio = np.clip(consensus_cls / (gates + 1e-7), 0.0, 1.0)
+        gated_probs = mean_mask_probs * (ratio[:, None, None] ** 2)
+
+        thresholds = np.array([CLASS_THRESHOLDS[c] for c in range(4)], dtype=np.float32)[:, None, None]
+        raw_bin = (gated_probs > thresholds).astype(np.uint8)
+        cleaned_mask = post_process_mask(raw_bin)    
+        
+        defects: List[dict] = []
+        for c, class_name in enumerate(DEFECT_CLASSES):
+            ch = cleaned_mask[c]
+            area = int(ch.sum())
+            if area > 0:
+                ys, xs = np.where(ch > 0)
+                bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+                defects.append({
+                    "defect_class": class_name,
+                    "label": DEFECT_LABELS[class_name],
+                    "confidence": round(float(consensus_cls[c]), 4),
+                    "area_px": area,
+                    "bbox": bbox,
+                    "rle_mask": mask_to_rle(ch),
+                })
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        has_defect = len(defects) > 0
+
+        self.total_requests += 1
+        if has_defect:
+            self.total_defective += 1
+        self.total_inference_ms += elapsed_ms
+
+        overlay_b64 = self._build_overlay(bgr_img, cleaned_mask) if return_overlay else None
+
+        return {
+            "mode": mode,
+            "use_tta": use_tta,
+            "decision": "REJECT" if has_defect else "PASS",
+            "has_defect": has_defect,
+            "inference_ms": elapsed_ms,
+            "class_probabilities": {DEFECT_CLASSES[c]: round(float(consensus_cls[c]), 4) for c in range(4)},
+            "defects": defects,
+            "overlay_png_base64": overlay_b64,
+        }    
