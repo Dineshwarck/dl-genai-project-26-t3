@@ -21,7 +21,7 @@ I systematically designed, implemented, and benchmarked **three distinct deep le
 
 All architectures were trained using a multi-task composite loss (**ComboLoss: 5.0x Focal Loss + Soft Dice Overlap Loss + 0.3x Auxiliary Binary Cross-Entropy**) coupled with defect-aware weighted sampling to resolve severe foreground-background and class imbalance (>50% completely defect-free strips, with rare defects representing <1% of pixels). In the final production notebook (`notebooks/final_notebook.ipynb`), Models 1 and 3 and the Stage 1 classifier training cells are preserved as commented reference blocks so that end-to-end execution focuses on **5-Fold Stratified Cross-Validation (30 epochs/fold)** of `ResAttentionUNet` across dual T4 GPUs via Distributed Data Parallel (DDP).
 
-My final inference pipeline integrates **5-Fold Cross-Validation Ensembling**, **4-Way Test-Time Augmentation (TTA)**, a **Two-Stage Consensus Classifier Ensemble**, **Soft Quadratic Gating**, and **calibrated connected-component area filtering**. My top-performing model, **ResAttentionUNet**, achieved a **Single-Fold Validation Official Score of 0.7191** (improving from **0.65905** single-fold to an all-time personal best of **0.67358 on the Kaggle Public Leaderboard** with the 5-Fold CV ensemble), outperforming standard transfer learning baselines while requiring 42% fewer parameters than the baseline Scratch U-Net.
+My final inference pipeline integrates **5-Fold Cross-Validation Ensembling**, **4-Way Test-Time Augmentation (TTA)**, a **Two-Stage Consensus Classifier Ensemble**, **Soft Quadratic Gating**, and **calibrated connected-component area filtering**. My top-performing model, **ResAttentionUNet**, achieved a **Single-Fold Validation Official Score of 0.7191** (improving from **0.65905** single-fold to an all-time personal best of **0.67358 on the Kaggle Public Leaderboard** with the 5-Fold CV ensemble), outperforming standard transfer learning baselines while requiring 42% fewer parameters than the baseline Scratch U-Net. Beyond offline experimentation, I productionized the 5-fold ensemble using **ONNX Runtime**, a **FastAPI** microservice, **SQLite-backed tracing and drift monitoring**, **GitHub Actions CI (`pytest`)**, and a live **$0-cost Hugging Face Spaces** deployment (`ckdineshwar/surfaceguard-ai`).
 
 ---
 
@@ -51,8 +51,9 @@ The remainder of this report is organized as follows:
 - **Section 4 (Input Representation & Canvas Strategy):** Explains native aspect-ratio canvas preservation versus downsampling trade-offs.
 - **Section 5 (Modeling & Experimentation):** Delivers in-depth architectural specifications, mathematical formulations, and training strategies for Model 1 (ScratchUNet), Model 2 (ResAttentionUNet with diagram), and Model 3 (PretrainedResNet34UNet).
 - **Section 6 (Performance & Comparative Analysis):** Details the official metric, evaluates loss curves, presents comparative benchmark tables, and discusses Kaggle submission outcomes.
-- **Section 7 (Conclusion & Future Work):** Synthesizes core engineering takeaways, operational failure modes, and architectural roadmaps.
-- **Section 8 (References):** Formally cites all academic literature and foundational frameworks.
+- **Section 7 (Production Deployment & MLOps Observability):** Documents ONNX export, the FastAPI microservice, automated CI testing, stage-level tracing, data/prediction drift monitoring, and the live Hugging Face Spaces deployment.
+- **Section 8 (Conclusion & Future Work):** Synthesizes core engineering takeaways, operational failure modes, and architectural roadmaps.
+- **Section 9 (References & Disclosures):** Formally cites all academic literature and foundational frameworks.
 
 ---
 
@@ -397,29 +398,62 @@ The progression of `ResAttentionUNet` from $0.62410$ (standalone) to $0.65905$ (
 
 ---
 
-## 7. Conclusion & Future Work
+## 7. Production Deployment & MLOps Observability
 
-### 7.1 Key Learnings
+To bridge the gap between offline competition modeling and real-world industrial deployment, I engineered a complete, **$0-cost production serving and observability stack** around the 5-Fold `ResAttentionUNet` ensemble and Stage 1 `SurfaceDefectClassifier`.
+
+### 7.1 ONNX Model Registry & Numerical Verification
+- **Decoupling Training from Serving:** Production containers exclude heavy training libraries (`torch`, `torchvision`, `albumentations`, `jupyter`), reducing runtime footprint to lightweight serving packages (`requirements-prod.txt`).
+- **ONNX Export (`scripts/fetch_and_export_onnx.py`):** All 5 `ResAttentionUNet` folds (`73.05 MB` each) and the Stage 1 `SurfaceDefectClassifier` (`32.64 MB`) were fetched from Weights & Biases, exported to ONNX (`opset_version=17`, dynamic batch axes), and verified against PyTorch outputs using `np.testing.assert_allclose(..., rtol=1e-3, atol=1e-3)`.
+- **Versioned Artifact Registry:** The 6 verified `.onnx` models (`379.45 MB` total) are stored as a single versioned W&B artifact (`surfaceguard-onnx:latest`) and pulled at container startup via `scripts/fetch_onnx_only.py`.
+
+### 7.2 FastAPI Inference Microservice & Serving Modes
+The serving layer (`app/`) follows clean separation of concerns:
+- **`app/config.py`:** Centralizes calibrated thresholds (`CLASS_THRESHOLDS`, `CLS_GATES`, `MIN_AREAS`, `MAX_AREAS`) and class color mappings.
+- **`app/schemas.py`:** Enforces strict **Pydantic** input/output contracts (`PredictionResponse`, `StageTimings`, `FeedbackRequest`, `MonitoringSummaryResponse`).
+- **`app/predictor.py`:** Implements pure NumPy/OpenCV/ONNX Runtime inference with `cv2.setNumThreads(0)` and startup warmup, supporting two serving profiles:
+  - **`fast` Mode (Default):** Evaluates Fold 0 + Stage 1 Classifier without TTA (~2.60 seconds on free cloud CPU) for interactive inspection.
+  - **`audit` Mode:** Evaluates the full 5-Fold `ResAttentionUNet` ensemble + Stage 1 Classifier (with optional 4-Way TTA, ~11.3–37.0 seconds on CPU) for maximum precision.
+- **`app/main.py`:** Exposes `GET /health`, `POST /predict`, `GET /metrics`, `GET /monitoring/summary`, `POST /feedback`, and interactive OpenAPI documentation at `/docs`.
+
+### 7.3 Automated Testing & CI/CD Pipeline
+- **Test Suite (`tests/test_api.py`, `pytest.ini`):** Covers unit tests for Fortran-order RLE encoding (`mask_to_rle`) and connected-component speckle filtering (`post_process_mask`), FastAPI input validation (`400` on empty/corrupted uploads, `404` on unknown feedback IDs), drift-alert logic, and live ONNX inference (`6 passed`).
+- **GitHub Actions CI (`.github/workflows/ci.yml`):** Automatically runs `pytest -v` on clean Ubuntu Linux runners using `requirements-prod.txt` and `requirements-dev.txt` on pushes and pull requests.
+
+### 7.4 Observability, Stage-Level Tracing & Drift Monitoring
+Because ground-truth pixel masks are unavailable in live factory operation, `app/monitoring.py` implements lightweight SQLite WAL telemetry (`logs/telemetry.db`) across three observability layers:
+1. **Stage-Level Request Tracing:** Assigns each request a unique 12-character `request_id` and records exact stage durations (`preprocess_ms`, `model_ms`, `postproc_ms`, `total_ms`), computing live $p_{50}$ and $p_{95}$ latency percentiles.
+2. **Data & Prediction Drift Detection:** Profiles incoming image `brightness_mean`, `contrast_std`, and `sharpness_var` (Laplacian variance) alongside output `defect_rate`. Raises `DRIFT_WARNING` when rolling defect rate diverges by $>20\%$ from the **51.58%** training baseline or when mean brightness drifts outside `[50, 205]`.
+3. **Human-in-the-Loop Concept Drift Queue:** Flags borderline predictions (`0.20 <= prob <= 0.45`) and captures operator overrides (`PASS` / `REJECT` + notes) via `POST /feedback` to measure live **QA Agreement Rate** and curate edge cases for retraining.
+
+### 7.5 Live Cloud Deployment ($0 Cost Architecture)
+- **Live Public Application:** Deployed on **Hugging Face Spaces** ([`ckdineshwar/surfaceguard-ai`](https://huggingface.co/spaces/ckdineshwar/surfaceguard-ai)) using `ui/gradio_app.py` with lazy ONNX model loading (`1.6s` startup artifact sync from W&B via `WANDB_API_KEY` Space secret), two interactive tabs (**Surface Inspection** + **Observability & Drift**), and a companion Streamlit + Docker stack (`ui/app.py`, `Dockerfile`, `start.sh`) for containerized environments.
+
+---
+
+## 8. Conclusion & Future Work
+
+### 8.1 Key Learnings
 1. **Multi-Objective Metric Alignment:** Optimizing solely for Foreground Dice is disastrous in industrial anomaly detection. Because clean sheets represent nearly half the data, false-alarm suppression (Empty Accuracy and FP Silence) commands 30% of the competition score. Balanced multi-task architectures and soft quadratic gating are essential.
 2. **Architectural Inductive Bias Trumps Raw Scale:** Despite possessing 41.7% fewer parameters than `ScratchUNet`, `ResAttentionUNet` dominated across all defect categories. Additive attention gates, `scSE` recalibration, and the multi-rate ASPP bottleneck effectively isolate localized pitting, elongated edge tears, and crazing networks from background rolling textures.
 3. **Value and Limitations of Transfer Learning:** ImageNet pre-training provides rapid initial convergence, but off-the-shelf square backbones struggle with extreme aspect ratios ($1:6.25$) unless combined with custom anisotropic pooling modules.
 
-### 7.2 Challenges Faced & Engineering Solutions
+### 8.2 Challenges Faced & Engineering Solutions
 - **Severe Foreground-Background Imbalance:** Solved using a hybrid ComboLoss (Focal Loss down-weighting clean pixels, Soft Dice optimizing region overlap).
 - **Extreme Class Sparsity on Defect B (4.3%):** Solved via defect-aware stratified sampling with 12x oversampling on rare defect instances.
 - **Kaggle Kernel Memory Exhaustion (Exit Code 137) & Multi-GPU Acceleration:** Standard multi-threading via `torch.nn.DataParallel` was found to leak host RAM catastrophically across POSIX worker threads due to Linux glibc multi-arena heap fragmentation (accumulating up to 28 GB of `VmData` across epochs). Instead of resorting to slow single-GPU execution for my flagship model, I architected a production-grade **2-GPU Distributed Data Parallel (DDP)** pipeline launched via `torchrun` with true process isolation (one independent OS process per GPU). Paired with Linux allocator tuning (`MALLOC_ARENA_MAX=2`, `MALLOC_TRIM_THRESHOLD_=65536`), OpenCV thread pooling suppression (`cv2.setNumThreads(0)`), and epoch-wise `malloc_trim(0)`, this eliminated GIL contention and host RAM leaks ($<4\text{ GB}$ peak memory), enabling full 40-epoch high-throughput training across both NVIDIA Tesla T4 GPUs without memory crashes.
 
-### 7.3 Actionable Areas for Future Improvement
+### 8.3 Actionable Areas for Future Improvement
 1. **Anisotropic / Strip-Attention Backbones:** Explore multi-scale strip-convolution architectures (e.g., MSCAN / SegNeXt-style encoders) or transformer-hybrid decoders tailored to extreme $1:6.25$ sheet aspect ratios.
 2. **Per-Class Threshold & Post-Processing Optimization:** Tune `CLASS_THRESHOLDS`, `CLS_GATES`, and `MIN_AREAS` directly on out-of-fold (OOF) validation predictions across all 5 folds.
-3. **Boundary-Aware Loss Functions:** Experiment with Lovasz-Hinge / Lovasz-Softmax loss fine-tuning in late epochs (with careful learning rate decay to avoid probability collapse).
+3. **Closed-Loop Retraining Automation:** Connect the SQLite/W&B QA feedback queue to an automated retraining trigger so operator-flagged mispredictions feed directly into scheduled fine-tuning runs.
 
 
 ---
 
-## 8. References & Disclosures
+## 9. References & Disclosures
 
-### 8.1 Academic Literature & Foundational Papers
+### 9.1 Academic Literature & Foundational Papers
 1. **Ronneberger, O., Fischer, P., & Brox, T. (2015).** *U-Net: Convolutional Networks for Biomedical Image Segmentation.* Medical Image Computing and Computer-Assisted Intervention (MICCAI), Springer, pp. 234–241.
 2. **He, K., Zhang, X., Ren, S., & Sun, J. (2016).** *Deep Residual Learning for Image Recognition.* IEEE Conference on Computer Vision and Pattern Recognition (CVPR), pp. 770–778.
 3. **Roy, A. G., Navab, N., & Wachinger, C. (2018).** *Concurrent Spatial and Channel ‘Squeeze & Excitation’ in Fully Convolutional Networks.* International Conference on Medical Image Computing and Computer-Assisted Intervention (MICCAI), pp. 421–429.
@@ -429,11 +463,11 @@ The progression of `ResAttentionUNet` from $0.62410$ (standalone) to $0.65905$ (
 7. **Paszke, A., et al. (2019).** *PyTorch: An Imperative Style, High-Performance Deep Learning Library.* Advances in Neural Information Processing Systems (NeurIPS 32), pp. 8024–8035.
 8. **Biewald, L. (2020).** *Experiment Tracking with Weights and Biases.* Software available from wandb.ai.
 
-### 8.2 Educational Resources & Technical Video References
+### 9.2 Educational Resources & Technical Video References
 1. **TileStats (2023).** *Attention Neural Networks: Boosting CNNs with SE and CBAM Attention.* YouTube Video Tutorial. Available at: [https://www.youtube.com/watch?v=cw38aJuQBHM](https://www.youtube.com/watch?v=cw38aJuQBHM) (Referenced for conceptual design of spatial and channel attention mechanisms and implementation of scSE blocks).
 2. **TileStats (2023).** *U-Net clearly explained | Image Segmentation with AI.* YouTube Video Tutorial. Available at: [https://www.youtube.com/watch?v=oxcgx75k6yU](https://www.youtube.com/watch?v=oxcgx75k6yU) (Referenced for encoder-decoder architectural principles, skip connection flow, and intersection-over-union/Dice loss dynamics).
 3. **TileStats Channel.** *Computer Vision and Statistical Concepts in Deep Learning.* YouTube Channel: [@tilestats](https://www.youtube.com/@tilestats). Available at: [https://www.youtube.com/@tilestats](https://www.youtube.com/@tilestats) (Referenced for foundational concepts in convolutional neural networks, segmentation evaluation metrics, and hyperparameter intuition).
 
-### 8.3 Generative AI & Developer Tooling Disclosures
+### 9.3 Generative AI & Developer Tooling Disclosures
 In accordance with academic integrity and GenAI project guidelines, the following AI technologies and platforms were employed during the design, analysis, and implementation of this project:
 1. **OpenAI ChatGPT (GPT-4o):** Consulted for conceptual understanding of segmentation loss functions (Focal vs. Dice weighting), mathematical formulation of multi-objective competition metrics, and exploratory brainstorming of post-processing heuristics.
