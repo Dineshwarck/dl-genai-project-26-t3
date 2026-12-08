@@ -21,7 +21,7 @@ I systematically designed, implemented, and benchmarked **three distinct deep le
 
 All architectures were trained using a multi-task composite loss (**ComboLoss: 5.0x Focal Loss + Soft Dice Overlap Loss + 0.3x Auxiliary Binary Cross-Entropy**) coupled with defect-aware weighted sampling to resolve severe foreground-background and class imbalance (>50% completely defect-free strips, with rare defects representing <1% of pixels). In the final production notebook (`notebooks/final_notebook.ipynb`), Models 1 and 3 and the Stage 1 classifier training cells are preserved as commented reference blocks so that end-to-end execution focuses on **5-Fold Stratified Cross-Validation (30 epochs/fold)** of `ResAttentionUNet` across dual T4 GPUs via Distributed Data Parallel (DDP).
 
-My final inference pipeline integrates **5-Fold Cross-Validation Ensembling**, **4-Way Test-Time Augmentation (TTA)**, a **Two-Stage Consensus Classifier Ensemble**, **Soft Quadratic Gating**, and **calibrated connected-component area filtering**. My top-performing model, **ResAttentionUNet**, achieved a **Single-Fold Validation Official Score of 0.7191** (improving from **0.65905** single-fold to an all-time personal best of **0.67358 on the Kaggle Public Leaderboard** with the 5-Fold CV ensemble), outperforming standard transfer learning baselines while requiring 42% fewer parameters than the baseline Scratch U-Net. Beyond offline experimentation, I productionized the 5-fold ensemble using **ONNX Runtime**, a **FastAPI** microservice, **SQLite-backed tracing and drift monitoring**, **GitHub Actions CI (`pytest`)**, and a live **$0-cost Hugging Face Spaces** deployment (`ckdineshwar/surfaceguard-ai`).
+My final inference pipeline integrates **5-Fold Cross-Validation Ensembling**, **4-Way Test-Time Augmentation (TTA)**, a **Two-Stage Consensus Classifier Ensemble**, **Soft Quadratic Gating**, and **calibrated connected-component area filtering**. My top-performing model, **ResAttentionUNet**, achieved a **Single-Fold Validation Official Score of 0.7191** (improving from **0.65905** single-fold to an all-time personal best of **0.67358 on the Kaggle Public Leaderboard** with the 5-Fold CV ensemble), outperforming standard transfer learning baselines while requiring 42% fewer parameters than the baseline Scratch U-Net. Beyond offline experimentation, I productionized the 5-fold ensemble using **ONNX Runtime**, a **FastAPI** microservice, **SQLite-backed tracing and drift monitoring**, **GitHub Actions CI (`pytest`)**, and a live **Hugging Face Spaces** deployment (`ckdineshwar/surfaceguard-ai`).
 
 ---
 
@@ -400,7 +400,7 @@ The progression of `ResAttentionUNet` from $0.62410$ (standalone) to $0.65905$ (
 
 ## 7. Production Deployment & MLOps Observability
 
-To bridge the gap between offline competition modeling and real-world industrial deployment, I engineered a complete, **$0-cost production serving and observability stack** around the 5-Fold `ResAttentionUNet` ensemble and Stage 1 `SurfaceDefectClassifier`.
+To bridge the gap between offline competition modeling and real-world industrial deployment, I engineered a complete **production serving and observability stack** around the 5-Fold `ResAttentionUNet` ensemble and Stage 1 `SurfaceDefectClassifier`.
 
 ### 7.1 ONNX Model Registry & Numerical Verification
 - **Decoupling Training from Serving:** Production containers exclude heavy training libraries (`torch`, `torchvision`, `albumentations`, `jupyter`), reducing runtime footprint to lightweight serving packages (`requirements-prod.txt`).
@@ -426,7 +426,7 @@ Because ground-truth pixel masks are unavailable in live factory operation, `app
 2. **Data & Prediction Drift Detection:** Profiles incoming image `brightness_mean`, `contrast_std`, and `sharpness_var` (Laplacian variance) alongside output `defect_rate`. Raises `DRIFT_WARNING` when rolling defect rate diverges by $>20\%$ from the **51.58%** training baseline or when mean brightness drifts outside `[50, 205]`.
 3. **Human-in-the-Loop Concept Drift Queue:** Flags borderline predictions (`0.20 <= prob <= 0.45`) and captures operator overrides (`PASS` / `REJECT` + notes) via `POST /feedback` to measure live **QA Agreement Rate** and curate edge cases for retraining.
 
-### 7.5 Live Cloud Deployment ($0 Cost Architecture)
+### 7.5 Live Cloud Deployment Architecture
 - **Live Public Application:** Deployed on **Hugging Face Spaces** ([`ckdineshwar/surfaceguard-ai`](https://huggingface.co/spaces/ckdineshwar/surfaceguard-ai)) using `ui/gradio_app.py` with lazy ONNX model loading (`1.6s` startup artifact sync from W&B via `WANDB_API_KEY` Space secret), two interactive tabs (**Surface Inspection** + **Observability & Drift**), and a companion Streamlit + Docker stack (`ui/app.py`, `Dockerfile`, `start.sh`) for containerized environments.
 
 ---
