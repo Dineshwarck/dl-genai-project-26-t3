@@ -183,13 +183,13 @@ class scSEBlock(nn.Module):
         super().__init__()
         self.cSE = nn.Sequential(
             nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(channels, max(channels // reduction, 4), kernel_size=1),
+            nn.Conv2d(channels, max(channels // reduction, 4), kernel_size=1, bias=False),
             nn.ReLU(inplace=True),
-            nn.Conv2d(max(channels // reduction, 4), channels, kernel_size=1),
+            nn.Conv2d(max(channels // reduction, 4), channels, kernel_size=1, bias=False),
             nn.Sigmoid()
         )
         self.sSE = nn.Sequential(
-            nn.Conv2d(channels, 1, kernel_size=1),
+            nn.Conv2d(channels, 1, kernel_size=1, bias=False),
             nn.Sigmoid()
         )
 
@@ -307,7 +307,7 @@ class ResBlockWithscSE(nn.Module):
 
 class ResAttentionUNet(nn.Module):
     """Upgraded ResAttentionUNet with Residual Attention, Aspect-Ratio ASPP, and Dynamic 1ch/3ch Input Adaptation."""
-    def __init__(self, in_channels=1, out_channels=4, atrous_rates=((1, 4), (2, 8), (3, 16))):
+    def __init__(self, in_channels=3, out_channels=4, atrous_rates=((1, 4), (2, 8), (3, 16))):
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels

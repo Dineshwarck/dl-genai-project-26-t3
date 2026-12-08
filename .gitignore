@@ -27,3 +27,9 @@ val_predictions.csv
 
 # Scratch & Temporary Scripts
 scratch/
+
+# ONNX files
+models/onnx/
+
+# Observability SQLite telemetry
+logs/

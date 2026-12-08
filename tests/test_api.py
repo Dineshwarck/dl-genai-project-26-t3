@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from app.monitoring import TelemetryStore
 
 from app.main import app, predictor
 from app.predictor import mask_to_rle, post_process_mask
@@ -62,3 +63,53 @@ def test_live_onnx_health_and_predict():
         body = pred_resp.json()
         assert body["decision"] in ("PASS", "REJECT")
         assert body["mode"] == "fast"
+
+# --- 3. Observability, Tracing & Drift Tests ---
+
+def test_telemetry_drift_detection_and_feedback(tmp_path):
+    store = TelemetryStore(db_path=str(tmp_path / "test_telemetry.db"))
+
+    # Simulate 12 dark, 100%-defective requests (triggers both Data & Prediction drift)
+    for i in range(12):
+        store.log_prediction({
+            "request_id": f"req-{i}",
+            "mode": "fast",
+            "use_tta": False,
+            "preprocess_ms": 5.0,
+            "model_ms": 500.0,
+            "postproc_ms": 10.0,
+            "total_ms": 515.0,
+            "brightness_mean": 25.0,
+            "contrast_std": 12.0,
+            "sharpness_var": 80.0,
+            "decision": "REJECT",
+            "has_defect": True,
+            "prob_a": 0.8,
+            "prob_b": 0.1,
+            "prob_c": 0.3,
+            "prob_d": 0.1,
+            "total_area_px": 500,
+            "is_borderline": True,
+        })
+
+    summary = store.get_summary()
+    assert summary["total_logged"] == 12
+    assert summary["drift_status"] == "DRIFT_WARNING"
+    assert summary["borderline_count"] == 12
+    assert any("Prediction Drift" in a for a in summary["drift_alerts"])
+    assert any("Data Drift" in a for a in summary["drift_alerts"])
+
+    fb = store.log_feedback("req-0", "PASS", notes="False alarm on roller mark")
+    assert fb["agreement"] is False
+    assert store.get_summary()["qa_agreement_rate"] == 0.0
+
+
+def test_feedback_unknown_request_returns_404(monkeypatch, tmp_path):
+    monkeypatch.setattr(predictor, "load_models", lambda: None)
+    monkeypatch.setattr(predictor, "telemetry", TelemetryStore(db_path=str(tmp_path / "api_fb.db")))
+    with TestClient(app) as client:
+        resp = client.post(
+            "/feedback",
+            json={"request_id": "missing-id", "operator_verdict": "PASS", "notes": "test"},
+        )
+        assert resp.status_code == 404
