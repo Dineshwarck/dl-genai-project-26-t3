@@ -1,3 +1,4 @@
+from app.schemas import FeedbackRequest, FeedbackResponse, MonitoringSummaryResponse
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -64,3 +65,20 @@ async def predict(
         return PredictionResponse(**result)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+@app.get("/monitoring/summary", response_model=MonitoringSummaryResponse)
+def monitoring_summary():
+    return MonitoringSummaryResponse(**predictor.telemetry.get_summary())
+
+
+@app.post("/feedback", response_model=FeedbackResponse)
+def submit_feedback(payload: FeedbackRequest):
+    try:
+        res = predictor.telemetry.log_feedback(
+            request_id=payload.request_id,
+            operator_verdict=payload.operator_verdict,
+            notes=payload.notes,
+        )
+        return FeedbackResponse(**res)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))

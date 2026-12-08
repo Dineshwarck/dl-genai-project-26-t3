@@ -1,6 +1,8 @@
 import base64
 import os
 import time
+import uuid
+from app.monitoring import TelemetryStore
 from typing import Dict, List, Optional, Tuple
 
 import cv2
@@ -62,10 +64,11 @@ def post_process_mask(mask_bin: np.ndarray) -> np.ndarray:
 class SurfaceGuardPredictor:
     """Production ONNX inference engine for 5-fold ResAttnetionUNet + Stage 1 Classifier."""
 
-    def __init__(self, onnx_dir: str = ONNX_DIR):
+    def __init__(self, onnx_dir: str = ONNX_DIR, telemetry: Optional[TelemetryStore] = None):
         self.onnx_dir = onnx_dir
         self.fold_sessions: List[ort.InferenceSession] = []
         self.classifier_session: Optional[ort.InferenceSession] = None
+        self.telemetry = telemetry or TelemetryStore()
 
         # Monitoring counters
         self.total_requests = 0
@@ -97,16 +100,22 @@ class SurfaceGuardPredictor:
         if self.classifier_session is not None:
             self.classifier_session.run(None, {"image": dummy})
 
-    def preprocess(self, image_bytes: bytes) -> Tuple[np.ndarray, np.ndarray]:
+    def preprocess(self, image_bytes: bytes) -> Tuple[np.ndarray, np.ndarray, Dict[str, float]]:
         arr = np.frombuffer(image_bytes,dtype=np.uint8)
         bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if bgr is None:
             raise ValueError("Invalid image file: could not decode image bytes.")
 
         bgr_resized = cv2.resize(bgr, (IMG_WIDTH, IMG_HEIGHT), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(bgr_resized, cv2.COLOR_BGR2GRAY)    
+        img_stats = {    
+            "brightness_mean": round(float(gray.mean()), 2),
+            "contrast_std": round(float(gray.std()), 2    ),
+            "sharpness_var": round(float(cv2.Laplacian(gray, cv2.CV_64F).var()),     2),
+        }
         rgb = cv2.cvtColor(bgr_resized, cv2.COLOR_BGR2RGB)
         tensor = (rgb.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...] #(1, 3, 128, 800)
-        return tensor, bgr_resized
+        return tensor, bgr_resized, img_stats
 
     def _run_tta_passes(self, session: ort.InferenceSession, x: np.ndarray, use_tta: bool) -> Tuple[np.ndarray, np.ndarray]:
         if not use_tta:
@@ -145,74 +154,114 @@ class SurfaceGuardPredictor:
             return ""
         return base64.b64encode(buf.tobytes()).decode("utf-8")
 
-    def predict(self, image_bytes: bytes, mode: str = "fast", use_tta:bool = False, return_overlay: bool = True) -> dict:
-        t0 = time.perf_counter()
-        x, bgr_img = self.preprocess(image_bytes)
+    def predict(self, image_bytes: bytes, mode: str = "fast", use_tta: bool = False, return_overlay: bool = True) -> dict:
+            request_id = uuid.uuid4().hex[:12]
+            t0 = time.perf_counter()
 
-        # Fast mode uses Fold 0 (~0.4-0.8s CPU); Audit mode ensembles all loaded folds
-        active_sessions = self.fold_sessions[:1] if mode == "fast" else self.fold_sessions
+            # Stage 1: Preprocess + Input Profiling
+            x, bgr_img, img_stats = self.preprocess(image_bytes)
+            t_pre = time.perf_counter()
 
-        mask_prob_sum = np.zeros((4, IMG_HEIGHT, IMG_WIDTH), dtype=np.float32)
-        seg_cls_sum = np.zeros((4,), dtype=np.float32)
+            # Stage 2: ONNX Model Inference
+            active_sessions = self.fold_sessions[:1] if mode == "fast" else self.fold_sessions
+            mask_prob_sum = np.zeros((4, IMG_HEIGHT, IMG_WIDTH), dtype=np.float32)
+            seg_cls_sum = np.zeros((4,), dtype=np.float32)
 
-        for sess in active_sessions:
-            p_mask, p_cls = self._run_tta_passes(sess, x, use_tta=use_tta)
-            mask_prob_sum +=p_mask
-            seg_cls_sum += p_cls
+            for sess in active_sessions:
+                p_mask, p_cls = self._run_tta_passes(sess, x, use_tta=use_tta)
+                mask_prob_sum += p_mask
+                seg_cls_sum += p_cls
 
-        mean_mask_probs = mask_prob_sum / len(active_sessions)
-        mean_seg_cls = seg_cls_sum / len(active_sessions)
+            mean_mask_probs = mask_prob_sum / len(active_sessions)
+            mean_seg_cls = seg_cls_sum / len(active_sessions)
 
-        # Two-Stage Classifier Consensus
-        if self.classifier_session is not None:
-            (clf_logits,) = self.classifier_session.run(None, {"image": x})
-            clf_probs = sigmoid(clf_logits[0])
-            consensus_cls = 0.5 * clf_probs + 0.5 * mean_seg_cls
-        else:
-            consensus_cls = mean_seg_cls
+            if self.classifier_session is not None:
+                (clf_logits,) = self.classifier_session.run(None, {"image": x})
+                clf_probs = sigmoid(clf_logits[0])
+                consensus_cls = 0.5 * clf_probs + 0.5 * mean_seg_cls
+            else:
+                consensus_cls = mean_seg_cls
+            t_model = time.perf_counter()
 
-        # Soft Quadratic Gating
-        gates = np.array([CLS_GATES[c] for c in range(4)], dtype=np.float32)
-        ratio = np.clip(consensus_cls / (gates + 1e-7), 0.0, 1.0)
-        gated_probs = mean_mask_probs * (ratio[:, None, None] ** 2)
+            # Stage 3: Gating + Post-Processing + Overlay
+            gates = np.array([CLS_GATES[c] for c in range(4)], dtype=np.float32)
+            ratio = np.clip(consensus_cls / (gates + 1e-7), 0.0, 1.0)
+            gated_probs = mean_mask_probs * (ratio[:, None, None] ** 2)
 
-        thresholds = np.array([CLASS_THRESHOLDS[c] for c in range(4)], dtype=np.float32)[:, None, None]
-        raw_bin = (gated_probs > thresholds).astype(np.uint8)
-        cleaned_mask = post_process_mask(raw_bin)    
-        
-        defects: List[dict] = []
-        for c, class_name in enumerate(DEFECT_CLASSES):
-            ch = cleaned_mask[c]
-            area = int(ch.sum())
-            if area > 0:
-                ys, xs = np.where(ch > 0)
-                bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
-                defects.append({
-                    "defect_class": class_name,
-                    "label": DEFECT_LABELS[class_name],
-                    "confidence": round(float(consensus_cls[c]), 4),
-                    "area_px": area,
-                    "bbox": bbox,
-                    "rle_mask": mask_to_rle(ch),
-                })
+            thresholds = np.array([CLASS_THRESHOLDS[c] for c in range(4)], dtype=np.float32)[:, None, None]
+            raw_bin = (gated_probs > thresholds).astype(np.uint8)
+            cleaned_mask = post_process_mask(raw_bin)
 
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        has_defect = len(defects) > 0
+            defects: List[dict] = []
+            total_area_px = 0
+            for c, class_name in enumerate(DEFECT_CLASSES):
+                ch = cleaned_mask[c]
+                area = int(ch.sum())
+                total_area_px += area
+                if area > 0:
+                    ys, xs = np.where(ch > 0)
+                    bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+                    defects.append({
+                        "defect_class": class_name,
+                        "label": DEFECT_LABELS[class_name],
+                        "confidence": round(float(consensus_cls[c]), 4),
+                        "area_px": area,
+                        "bbox": bbox,
+                        "rle_mask": mask_to_rle(ch),
+                    })
 
-        self.total_requests += 1
-        if has_defect:
-            self.total_defective += 1
-        self.total_inference_ms += elapsed_ms
+            overlay_b64 = self._build_overlay(bgr_img, cleaned_mask) if return_overlay else None
+            t_post = time.perf_counter()
 
-        overlay_b64 = self._build_overlay(bgr_img, cleaned_mask) if return_overlay else None
+            preprocess_ms = round((t_pre - t0) * 1000.0, 2)
+            model_ms = round((t_model - t_pre) * 1000.0, 2)
+            postproc_ms = round((t_post - t_model) * 1000.0, 2)
+            total_ms = round((t_post - t0) * 1000.0, 2)
 
-        return {
-            "mode": mode,
-            "use_tta": use_tta,
-            "decision": "REJECT" if has_defect else "PASS",
-            "has_defect": has_defect,
-            "inference_ms": elapsed_ms,
-            "class_probabilities": {DEFECT_CLASSES[c]: round(float(consensus_cls[c]), 4) for c in range(4)},
-            "defects": defects,
-            "overlay_png_base64": overlay_b64,
-        }    
+            has_defect = len(defects) > 0
+            decision = "REJECT" if has_defect else "PASS"
+            is_borderline = any(0.20 <= float(consensus_cls[c]) <= 0.45 for c in range(4))
+
+            self.total_requests += 1
+            if has_defect:
+                self.total_defective += 1
+            self.total_inference_ms += total_ms
+
+            self.telemetry.log_prediction({
+                "request_id": request_id,
+                "mode": mode,
+                "use_tta": use_tta,
+                "preprocess_ms": preprocess_ms,
+                "model_ms": model_ms,
+                "postproc_ms": postproc_ms,
+                "total_ms": total_ms,
+                "brightness_mean": img_stats["brightness_mean"],
+                "contrast_std": img_stats["contrast_std"],
+                "sharpness_var": img_stats["sharpness_var"],
+                "decision": decision,
+                "has_defect": has_defect,
+                "prob_a": round(float(consensus_cls[0]), 4),
+                "prob_b": round(float(consensus_cls[1]), 4),
+                "prob_c": round(float(consensus_cls[2]), 4),
+                "prob_d": round(float(consensus_cls[3]), 4),
+                "total_area_px": total_area_px,
+                "is_borderline": is_borderline,
+            })
+
+            return {
+                "request_id": request_id,
+                "mode": mode,
+                "use_tta": use_tta,
+                "decision": decision,
+                "has_defect": has_defect,
+                "inference_ms": total_ms,
+                "timings": {
+                    "preprocess_ms": preprocess_ms,
+                    "model_ms": model_ms,
+                    "postproc_ms": postproc_ms,
+                    "total_ms": total_ms,
+                },
+                "class_probabilities": {DEFECT_CLASSES[c]: round(float(consensus_cls[c]), 4) for c in range(4)},
+                "defects": defects,
+                "overlay_png_base64": overlay_b64,
+            }
