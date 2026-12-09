@@ -20,16 +20,47 @@ class StageTimings(BaseModel):
     postproc_ms: float
     total_ms: float
 
+
+class InputMetadata(BaseModel):
+    original_height: int
+    original_width: int
+    original_channels: int
+    model_input_shape: List[int]
+    brightness_mean: float
+    contrast_std: float
+    sharpness_var: float
+
+
+class ClassStageBreakdown(BaseModel):
+    defect_class: str
+    label: str
+    p_clf: Optional[float] = None
+    p_seg_cls: float
+    p_consensus: float
+    gate_threshold: float
+    gate_multiplier: float
+    pixel_threshold: float
+    raw_px: int
+    gated_px: int
+    final_px: int
+    speckles_removed_px: int
+
+
 class PredictionResponse(BaseModel):
     request_id: str
+    otel_trace_id: str
     mode: str
     use_tta: bool
-    decision: str = Field(..., description="'PASS' if no defects detected, esle 'REJECT'")
+    decision: str = Field(..., description="'PASS' if no defects detected, else 'REJECT'")
     has_defect: bool
     inference_ms: float
     timings: StageTimings
+    input_metadata: InputMetadata
+    stage_breakdown: List[ClassStageBreakdown]
     class_probabilities: Dict[str, float]
     defects: List[DefectDetection]
+    raw_overlay_png_base64: Optional[str] = None
+    gated_overlay_png_base64: Optional[str] = None
     overlay_png_base64: Optional[str] = None
 
 class MetricsResponse(BaseModel):

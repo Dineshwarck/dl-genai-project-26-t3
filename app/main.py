@@ -2,7 +2,8 @@ from app.schemas import FeedbackRequest, FeedbackResponse, MonitoringSummaryResp
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from app.predictor import SurfaceGuardPredictor
 from app.schemas import HealthResponse, MetricsResponse, PredictionResponse
@@ -65,6 +66,11 @@ async def predict(
         return PredictionResponse(**result)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+@app.get("/metrics/prometheus")
+def prometheus_metrics():
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
 
 @app.get("/monitoring/summary", response_model=MonitoringSummaryResponse)
 def monitoring_summary():

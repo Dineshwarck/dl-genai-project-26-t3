@@ -11,3 +11,7 @@ wandb
 streamlit
 requests
 gradio
+prometheus-client
+opentelemetry-api
+opentelemetry-sdk
+matplotlib

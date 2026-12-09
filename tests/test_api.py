@@ -63,6 +63,13 @@ def test_live_onnx_health_and_predict():
         body = pred_resp.json()
         assert body["decision"] in ("PASS", "REJECT")
         assert body["mode"] == "fast"
+        assert "otel_trace_id" in body and len(body["otel_trace_id"]) == 32
+        assert body["input_metadata"]["model_input_shape"] == [1, 3, 128, 800]
+        assert len(body["stage_breakdown"]) == 4
+
+        prom_resp = client.get("/metrics/prometheus")
+        assert prom_resp.status_code == 200
+        assert "surfaceguard_requests_total" in prom_resp.text
 
 # --- 3. Observability, Tracing & Drift Tests ---
 
@@ -113,3 +120,11 @@ def test_feedback_unknown_request_returns_404(monkeypatch, tmp_path):
             json={"request_id": "missing-id", "operator_verdict": "PASS", "notes": "test"},
         )
         assert resp.status_code == 404
+
+
+def test_prometheus_endpoint_always_available(monkeypatch):
+    monkeypatch.setattr(predictor, "load_models", lambda: None)
+    with TestClient(app) as client:
+        resp = client.get("/metrics/prometheus")
+        assert resp.status_code == 200
+        assert "surfaceguard_stage_latency_seconds" in resp.text
